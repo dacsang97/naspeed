@@ -20,6 +20,17 @@ FUNCTION_RUSTC_REV := 58cf8f9c35b355199727627d07ae34a4e2846d67
 dev-build:
 	$(CARGO) build --locked
 
+# Benchmark this checkout's release build against real projects in a scratch
+# dir with a throwaway store (see scripts/bench_suite.py and bench_projects.json).
+BENCH_PROJECTS ?=
+BENCH_OUT ?= target/bench/bench.json
+BENCH_ARGS ?=
+
+.PHONY: bench
+bench:
+	$(CARGO) build --release --locked
+	python3 -I scripts/bench_suite.py $(if $(BENCH_PROJECTS),--projects "$(BENCH_PROJECTS)") --out "$(BENCH_OUT)" $(BENCH_ARGS)
+
 .PHONY: function-driver function-driver-test
 function-driver:
 	@set -eu; \

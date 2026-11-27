@@ -4,3 +4,6 @@ target
 docs/node_modules/
 docs/.vitepress/dist/
 docs/.vitepress/cache/
+
+# Local bench profiles (private project paths)
+scripts/bench_projects.local.json

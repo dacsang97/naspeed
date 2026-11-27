@@ -1,0 +1,52 @@
+{
+  "nazz-core": {
+    "path": "../nazz-core",
+    "siblings": [],
+    "offline": true,
+    "build_args": [
+      "--workspace",
+      "--all-targets"
+    ],
+    "leaf_file": "crates/nazz-sandbox/src/lib.rs",
+    "deep_file": "crates/nazz-core/src/lib.rs",
+    "test_args": [
+      "--workspace"
+    ],
+    "scenarios": [
+      "cold",
+      "second_checkout",
+      "noop",
+      "leaf_edit",
+      "deep_edit",
+      "test"
+    ],
+    "cold_runs": 1,
+    "edit_runs": 2
+  },
+  "naspeed": {
+    "path": ".",
+    "revision": "7d6e552",
+    "siblings": [],
+    "offline": true,
+    "build_args": [],
+    "leaf_file": "src/lib.rs",
+    "deep_file": null,
+    "test_args": [
+      "--lib"
+    ],
+    "scenarios": [
+      "cold",
+      "second_checkout",
+      "noop",
+      "leaf_edit",
+      "test"
+    ],
+    "notes": [
+      "Input pinned to commit 7d6e552 so later naspeed changes do not change the bench input.",
+      "Single package: no deep_edit scenario; leaf_edit edits src/lib.rs, which rebuilds the whole naspeed crate (lib and bin).",
+      "The pin predates the build.rs fix that stops the test tracer dylib from embedding its absolute -o path (-install_name). At 7d6e552 a second checkout still misses 2 units (254/2); the working tree gives full hits. The fix shows in this bench only after it is committed and the pin is moved past that commit; the pin stays at 7d6e552 until then."
+    ],
+    "cold_runs": 1,
+    "edit_runs": 2
+  }
+}
