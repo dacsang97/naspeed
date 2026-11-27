@@ -33,6 +33,8 @@ pub struct LruReport {
     pub staging_removed: usize,
     /// Orphan view records (worktree gone) removed.
     pub views_removed: usize,
+    /// `naspeed explain` records and unit pointers whose entry is gone.
+    pub key_records_removed: usize,
 }
 
 fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -131,6 +133,24 @@ pub fn run(
         }
     }
     let mut total: u64 = sizes.values().map(|(_, s)| s).sum();
+
+    // `naspeed explain` records count toward the cap. Each lives as long as
+    // its entry; a unit pointer as long as the record it names.
+    let key_dir = crate::wrapper::key_inputs::dir(store);
+    let units_dir = key_dir.join("units");
+    let mut key_files = Vec::new();
+    walk_files(&key_dir, &mut key_files);
+    let mut records: HashMap<String, (PathBuf, u64)> = HashMap::new();
+    let mut unit_pointers = Vec::new();
+    for path in key_files {
+        total += std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if path.starts_with(&units_dir) {
+            unit_pointers.push(path);
+        } else if let Some(key) = path.file_stem().map(|k| k.to_string_lossy().into_owned()) {
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            records.insert(key, (path, size));
+        }
+    }
     report.bytes_before = total;
 
     // ---- Mark phase: action records, their trees, and active leases ----
@@ -139,10 +159,9 @@ pub fn run(
     // age out by `max_age` only: cap pressure applies to entries, since
     // freeing record objects needs the grace window anyway.
     let live_keys: HashSet<String> = crate::store::lease::active_keys(store, grace);
-    let mut live_objects: HashSet<String> =
-        crate::store::lease::active_guards(store, grace)
-            .into_iter()
-            .collect();
+    let mut live_objects: HashSet<String> = crate::store::lease::active_guards(store, grace)
+        .into_iter()
+        .collect();
     let mut live_trees: HashSet<String> = HashSet::new();
     let mut dead_action_files = Vec::new();
     let mut action_files = Vec::new();
@@ -162,9 +181,7 @@ pub fn run(
             serde_json::from_slice::<crate::engine::action_result::ActionResult>(&b).ok()
         });
         let mut last_used = mtime as i64;
-        let (objects, tree_ok, tree_digest) = match parsed
-            .as_ref()
-            .filter(|r| r.action_key == key)
+        let (objects, tree_ok, tree_digest) = match parsed.as_ref().filter(|r| r.action_key == key)
         {
             Some(r) => {
                 last_used = r.created.max(mtime) as i64;
@@ -172,8 +189,7 @@ pub fn run(
                 let mut tree_ok = r.output_tree.is_empty();
                 if !r.output_tree.is_empty()
                     && let Ok(tb) = std::fs::read(store.tree_path(&r.output_tree))
-                    && let Ok(t) =
-                        serde_json::from_slice::<crate::store::tree::Tree>(&tb)
+                    && let Ok(t) = serde_json::from_slice::<crate::store::tree::Tree>(&tb)
                 {
                     tree_ok = true;
                     for e in &t.entries {
@@ -216,6 +232,10 @@ pub fn run(
             // Sorted by last use: nothing after this is older either.
             break;
         }
+        if let Some((_, size)) = records.get(&entry.key) {
+            total = total.saturating_sub(*size);
+            report.bytes_freed += size;
+        }
         for o in &entry.outputs {
             let count = refs.entry(o.object.as_str()).or_default();
             *count = count.saturating_sub(1);
@@ -231,6 +251,36 @@ pub fn run(
         evicted.push((entry.key.clone(), path.clone()));
     }
     report.entries_removed = evicted.len();
+
+    let evicted_keys: HashSet<&str> = evicted.iter().map(|(k, _)| k.as_str()).collect();
+    let live_entry_keys: HashSet<&str> = entries
+        .iter()
+        .map(|(e, _, _)| e.key.as_str())
+        .filter(|k| !evicted_keys.contains(k))
+        .collect();
+    let mut dead_records = Vec::new();
+    let mut live_records: HashSet<&str> = HashSet::new();
+    for (key, (path, size)) in &records {
+        if live_entry_keys.contains(key.as_str()) {
+            live_records.insert(key.as_str());
+        } else if evicted_keys.contains(key.as_str()) {
+            // Its size was freed with the entry.
+            dead_records.push(path.clone());
+        } else if older_than(path, grace) {
+            report.bytes_freed += size;
+            dead_records.push(path.clone());
+        } else {
+            live_records.insert(key.as_str());
+        }
+    }
+    let dead_pointers: Vec<PathBuf> = unit_pointers
+        .into_iter()
+        .filter(|p| {
+            let named = std::fs::read_to_string(p).unwrap_or_default();
+            !live_records.contains(named.trim()) && older_than(p, grace)
+        })
+        .collect();
+    report.key_records_removed = dead_records.len() + dead_pointers.len();
 
     // Unreferenced objects past the grace period (e.g. left by a crash).
     for (name, (path, size)) in &sizes {
@@ -291,6 +341,9 @@ pub fn run(
     if dry_run {
         return Ok(report);
     }
+    for path in dead_records.iter().chain(&dead_pointers) {
+        let _ = crate::platform::remove_file(path);
+    }
     for path in dead_action_files.iter().chain(stale_trees.iter()) {
         let _ = crate::platform::remove_file(path);
     }
@@ -338,4 +391,92 @@ pub fn run(
         }
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::CowMode;
+    use crate::store::{ENTRY_VERSION, OutputFile};
+    use crate::wrapper::key_inputs::{self, KeyRecord};
+
+    fn backdate(path: &Path) {
+        let old = filetime::FileTime::from_system_time(SystemTime::now() - 2 * GRACE);
+        filetime::set_file_mtime(path, old).unwrap();
+    }
+
+    fn record(store: &Store, key: &str, unit: &str) {
+        key_inputs::write(
+            store,
+            &KeyRecord {
+                version: key_inputs::RECORD_VERSION,
+                key: key.to_owned(),
+                tier1: "1".repeat(64),
+                crate_name: "x".into(),
+                unit: unit.to_owned(),
+                created: 0,
+                tier1_fields: vec![("field".into(), "#x".repeat(500))],
+                tier2_fields: Vec::new(),
+            },
+        );
+    }
+
+    #[test]
+    fn key_records_count_toward_the_cap_and_go_with_their_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), CowMode::Copy).unwrap();
+        let src = dir.path().join("src.bin");
+        std::fs::write(&src, b"object").unwrap();
+        let (object, size) = store.ingest_object(&src).unwrap();
+        let live_key = "a".repeat(64);
+        store
+            .write_entry(&Entry {
+                version: ENTRY_VERSION,
+                key: live_key.clone(),
+                tier1: "1".repeat(64),
+                crate_name: "x".into(),
+                outputs: vec![OutputFile {
+                    name: "libx.rlib".into(),
+                    object,
+                    size,
+                    mode: 0o644,
+                }],
+                dep_info: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                created: crate::store::now_secs(),
+                texts: Vec::new(),
+                symlinks: Vec::new(),
+                dirs: Vec::new(),
+                compile_ms: 0,
+            })
+            .unwrap();
+        record(&store, &live_key, &"c".repeat(64));
+        let orphan = "b".repeat(64);
+        record(&store, &orphan, &"d".repeat(64));
+        let mut files = Vec::new();
+        walk_files(&key_inputs::dir(&store), &mut files);
+        assert_eq!(files.len(), 4, "two records, two unit pointers");
+        for f in &files {
+            backdate(f);
+        }
+        let record_bytes: u64 = files
+            .iter()
+            .map(|f| std::fs::metadata(f).unwrap().len())
+            .sum();
+
+        let r = run(&store, u64::MAX, None, false, GRACE).unwrap();
+        assert_eq!(r.bytes_before, size + record_bytes);
+        assert_eq!(r.key_records_removed, 2, "orphan record and its pointer");
+        assert!(key_inputs::read(&store, &live_key).is_some());
+        assert!(key_inputs::read(&store, &orphan).is_none());
+
+        // Over the cap: the entry is evicted and its record with it.
+        let r = run(&store, 0, None, false, GRACE).unwrap();
+        assert_eq!(r.entries_removed, 1);
+        assert!(key_inputs::read(&store, &live_key).is_none());
+        let mut left = Vec::new();
+        walk_files(&key_inputs::dir(&store), &mut left);
+        assert!(left.is_empty(), "{left:?}");
+    }
 }

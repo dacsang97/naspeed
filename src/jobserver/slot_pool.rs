@@ -17,29 +17,51 @@ pub(crate) fn slot_path(dir: &Path, i: usize) -> PathBuf {
     dir.join(format!("{i}.lock"))
 }
 
+/// Outcome of one non-blocking pass over the slots.
+pub enum TryAcquire {
+    Got(Slot),
+    AllBusy,
+    /// The slot dir is unusable.
+    Unusable,
+}
+
+/// One non-blocking pass over every slot, starting at one picked by pid.
+pub fn try_acquire(dir: &Path, slots: usize) -> TryAcquire {
+    let slots = slots.max(1);
+    if std::fs::create_dir_all(dir).is_err() {
+        return TryAcquire::Unusable;
+    }
+    let start = std::process::id() as usize % slots;
+    for offset in 0..slots {
+        let i = (start + offset) % slots;
+        match key_lock::try_lock(&slot_path(dir, i), Mode::Exclusive) {
+            Ok(Some(lock)) => {
+                return TryAcquire::Got(Slot {
+                    index: i,
+                    _lock: lock,
+                });
+            }
+            Ok(None) => {}
+            Err(_) => return TryAcquire::Unusable,
+        }
+    }
+    TryAcquire::AllBusy
+}
+
 /// Take a free slot, or wait on one. `None` only if the slot dir is
 /// unusable, in which case rustc runs unthrottled rather than failing.
 pub fn acquire(dir: &Path, slots: usize) -> Option<Slot> {
     let slots = slots.max(1);
-    std::fs::create_dir_all(dir).ok()?;
     let start = std::process::id() as usize % slots;
     // Poll every slot non-blocking first, then block on one picked by pid.
     // Polling again after a short sleep spreads waiters over freed slots
     // instead of queueing them all behind one.
     let mut delay = Duration::from_millis(20);
     for round in 0.. {
-        for offset in 0..slots {
-            let i = (start + offset) % slots;
-            match key_lock::try_lock(&slot_path(dir, i), Mode::Exclusive) {
-                Ok(Some(lock)) => {
-                    return Some(Slot {
-                        index: i,
-                        _lock: lock,
-                    });
-                }
-                Ok(None) => {}
-                Err(_) => return None,
-            }
+        match try_acquire(dir, slots) {
+            TryAcquire::Got(slot) => return Some(slot),
+            TryAcquire::AllBusy => {}
+            TryAcquire::Unusable => return None,
         }
         if round >= 50 {
             let lock = key_lock::lock(&slot_path(dir, start), Mode::Exclusive).ok()?;

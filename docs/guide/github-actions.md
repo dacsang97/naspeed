@@ -90,8 +90,33 @@ any entry for the same compiler, so a dependency bump still starts from a warm
 store. GitHub evicts the least recently used entries past 10 GB per
 repository; `cache-max-gb` (default 3) caps each exported store.
 
+The export compresses objects with zstd (level 3, on every core) and skips
+objects that are small or do not compress. The cap counts the bytes in the
+exported directory, compressed objects at their compressed size, so it bounds
+what the cache saves and restores. Earlier versions counted the raw
+size; the same `cache-max-gb` now holds several times more entries. Import
+reads both layouts, so a store saved by an older naspeed still restores.
+
+Every record is verified on import: entries and manifests get the same checks
+as a peer's, and each object is decompressed into a temp file, checked against
+its blake3 and size, and only then moved into the store. An entry is written
+after all of its objects, so a truncated or corrupted archive costs the
+entries it touches, never a bad object or an entry with a missing one; the
+import reports how many it skipped and why (`invalid`, `incomplete`,
+`corrupt_objects`, `missing_objects`) and still succeeds. A corrupt object file
+is also removed from the directory, so the next export writes a good copy.
+
+Executables (binaries and test harnesses, often 100 MB and more in debug
+builds) are exported after every library and build-script entry, with
+whatever room the cap leaves (`export_executables = "fill"`). They change with
+any edit of a crate they link, so they are the least likely entries to hit on
+the next run; libraries are never left out to make room for them. Set
+`NASPEED_EXPORT_EXECUTABLES=yes` (plain most-recently-used order) or `no` in the
+job's environment, or pass `--executables` to `naspeed cache export`.
+
 Every export also writes `.naspeed/export-summary.json` into the exported
-directory: selected and newly copied bytes, per auxiliary family (`go/build`,
+directory: selected and newly copied bytes, the objects' raw and stored size,
+exported and skipped executables, per auxiliary family (`go/build`,
 `go/mod/cache/download`, `oci/buildkit`). A cache key is immutable, so a save always re-uploads the
 whole payload; the action reads that summary and skips re-saving when fewer
 than `save-min-delta-mb` (default 50) new bytes were copied, which stops a

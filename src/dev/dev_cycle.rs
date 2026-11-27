@@ -7,7 +7,7 @@ use std::time::Instant;
 use anyhow::Result;
 
 use super::affected_bins::affected_bins;
-use super::affected_tests::{self, Scope, TestRun};
+use super::affected_tests::{self, TestRun};
 use super::cargo_runner::{CargoOutcome, message_format, run_cargo};
 use super::dev_loop::DevLoop;
 use super::dev_settings::is_rust_input;
@@ -64,27 +64,12 @@ impl DevLoop {
             self.bus
                 .status(slot.settings.bin.clone(), AppState::Building);
         }
-        // The pre-build check guards `ns test` scope and reports errors on
-        // the startup pass; an edit rebuild lets `cargo build` report the
-        // same errors instead of paying a second cargo scan per change.
-        if initial {
-            let check_scope = self.cargo_check_scope(&rust);
-            status_line::info(
-                &self.bus,
-                format!("checking {} (startup)", check_scope.describe()),
-            );
-            let args = self.cargo_check_args(&check_scope);
-            let check = self.cargo(&args, pending)?;
-            if check.interrupted {
-                return Ok(());
-            }
-            if !check.success {
-                report_failure(&self.bus, "check", &check, started);
-                self.cycle_done(false, started, check.errors.len());
-                self.restore_app_statuses();
-                return Ok(());
-            }
-        }
+        // No separate `cargo check` pass, at startup or after an edit: the
+        // check covered exactly the packages and bins the build compiles, so
+        // `cargo build` reports the same errors (and streams the same
+        // progress), while a check first made startup compile every
+        // dependency twice (metadata, then code) before anything could run.
+        // A failed build keeps tests from starting, as the check did.
         let bin_names = self
             .settings
             .apps
@@ -95,10 +80,7 @@ impl DevLoop {
         status_line::info(
             &self.bus,
             if initial {
-                format!(
-                    "check ok in {}; building {bin_names}",
-                    status_line::ms(started.elapsed())
-                )
+                format!("building {bin_names} (startup)")
             } else {
                 format!("building {bin_names} ({})", self.describe(&rust))
             },
@@ -381,26 +363,6 @@ impl DevLoop {
         Ok(())
     }
 
-    fn cargo_check_scope(&self, rust: &BTreeSet<PathBuf>) -> Scope {
-        match affected_tests::changed_scope(
-            self.toolchain.cargo_graph().expect("cargo graph"),
-            rust,
-        ) {
-            Scope::Workspace => Scope::Workspace,
-            Scope::Packages(mut names) => {
-                names.extend(self.settings.apps.iter().map(|app| app.owner.clone()));
-                Scope::Packages(names)
-            }
-        }
-    }
-
-    fn cargo_check_args(&self, scope: &Scope) -> Vec<String> {
-        let mut args = vec!["check".to_string(), message_format().to_string()];
-        args.extend(scope.cargo_args());
-        self.append_cargo_bins(&mut args);
-        args
-    }
-
     /// Attempt `ns patch` for the live app: every changed input must be a
     /// Rust source file owned by that app's package, and the patch must
     /// apply cleanly. Returns true when the running process picked up the
@@ -457,8 +419,8 @@ impl DevLoop {
     }
 
     fn cargo(&self, args: &[String], pending: &mut BTreeSet<PathBuf>) -> Result<CargoOutcome> {
-        // Only `cargo build` publishes app patches; `cargo check` and test
-        // builds keep patch mode off.
+        // Only `cargo build` publishes app patches; other cargo runs keep
+        // patch mode off.
         let live = (args.first().map(String::as_str) == Some("build"))
             .then(|| self.settings.apps.iter().find_map(|app| app.live.as_deref()))
             .flatten();

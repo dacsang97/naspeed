@@ -279,7 +279,38 @@ pub fn sweep_profile(
         }
     }
     sweep_incremental(&profile.join("incremental"), dry_run, &mut stats);
+    sweep_check_dirs(profile, dry_run, &mut stats);
     Ok(stats)
+}
+
+/// A check-mode dir older than this was left by a check that died.
+const STALE_CHECK_DIR: Duration = Duration::from_secs(3600);
+
+/// Remove check-mode dirs (`NASPEED_CHECK`) a crashed wrapper left in the
+/// profile dir or above it inside the target dir.
+fn sweep_check_dirs(profile: &Path, dry_run: bool, stats: &mut SweepStats) {
+    use crate::wrapper::check_executable::{CHECK_DIR_PREFIX, check_dir_parents};
+    for parent in check_dir_parents(profile) {
+        let Ok(rd) = std::fs::read_dir(parent) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let stale = entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(CHECK_DIR_PREFIX)
+                && entry.file_type().is_ok_and(|t| t.is_dir())
+                && entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| SystemTime::now().duration_since(t).ok())
+                    .is_some_and(|age| age > STALE_CHECK_DIR);
+            if stale {
+                remove(&entry.path(), dry_run, stats);
+            }
+        }
+    }
 }
 
 /// Keep only the newest session (`s-…` dir and its `.lock`) per crate.
@@ -532,6 +563,32 @@ mod tests {
             profile.join("build/a").exists(),
             "the package still has a unit"
         );
+    }
+
+    #[test]
+    fn stale_check_dirs_are_removed_inside_the_target_dir_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let target = ws.join("target");
+        let profile = target.join("debug");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(target.join("CACHEDIR.TAG"), b"Signature").unwrap();
+        let old = filetime::FileTime::from_system_time(SystemTime::now() - 2 * STALE_CHECK_DIR);
+        let make = |p: PathBuf, backdate: bool| {
+            std::fs::create_dir_all(&p).unwrap();
+            if backdate {
+                filetime::set_file_mtime(&p, old).unwrap();
+            }
+            p
+        };
+        let in_profile = make(profile.join(".nck0a1b2c"), true);
+        let in_target = make(target.join(".nck3d4e5f6a7b"), true);
+        let running = make(profile.join(".nck9f8e7d"), false);
+        let in_workspace = make(ws.join(".nck112233"), true);
+        sweep_profile(&profile, false, None).unwrap();
+        assert!(!in_profile.exists() && !in_target.exists());
+        assert!(running.exists(), "a check still running keeps its dir");
+        assert!(in_workspace.exists(), "nothing outside the target dir");
     }
 
     #[test]

@@ -164,6 +164,17 @@ pub fn apply(doc: &mut DocumentMut, edits: &[Edit], state: &mut SetupState) -> R
     Ok(changed)
 }
 
+/// Setup wrote `path` earlier and it still holds what setup wrote: setup
+/// owns it and may change or remove it (the original stays recorded, so
+/// `uninstall` still restores it). False when setup never wrote it or the
+/// owner changed it since.
+pub fn still_ours(doc: &DocumentMut, path: &[String], state: &SetupState) -> bool {
+    state
+        .changes
+        .iter()
+        .any(|c| c.path == path && c.written.is_some() && get(doc, path) == c.written)
+}
+
 /// Undo `state.changes` on `doc` key by key. A key the owner changed after
 /// setup is left as the owner set it; its path is returned in `kept`.
 pub fn revert(doc: &mut DocumentMut, state: &SetupState) -> Result<Vec<Vec<String>>> {
@@ -258,5 +269,29 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn a_key_setup_wrote_is_ours_until_the_owner_changes_it() {
+        let jobs = key(&["build", "jobs"]);
+        let mut doc: DocumentMut = ORIGINAL.parse().unwrap();
+        let mut state = SetupState::default();
+        // The owner's own value: not ours.
+        assert!(!still_ours(&doc, &jobs, &state));
+        apply(&mut doc, &[Edit::Set(jobs.clone(), "4".into())], &mut state).unwrap();
+        assert!(still_ours(&doc, &jobs, &state));
+        // Removing it keeps the original recorded: uninstall restores the
+        // value (re-added at the end of its table).
+        apply(&mut doc, &[Edit::Remove(jobs.clone())], &mut state).unwrap();
+        assert_eq!(get(&doc, &jobs), None);
+        assert!(!still_ours(&doc, &jobs, &state));
+        revert(&mut doc, &state).unwrap();
+        assert_eq!(get(&doc, &jobs).as_deref(), Some("2"));
+        // The owner set it after setup: theirs.
+        let mut doc: DocumentMut = ORIGINAL.parse().unwrap();
+        let mut state = SetupState::default();
+        apply(&mut doc, &[Edit::Set(jobs.clone(), "4".into())], &mut state).unwrap();
+        set(&mut doc, &jobs, parse_value("6").unwrap());
+        assert!(!still_ours(&doc, &jobs, &state));
     }
 }

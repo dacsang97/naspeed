@@ -30,6 +30,7 @@ const SUBCOMMANDS: &[&str] = &[
     "check",
     "fmt",
     "stats",
+    "explain",
     "update",
     "__test-run",
     "__warm-incremental",
@@ -140,6 +141,8 @@ pub enum SharedCommand {
     Fmt(crate::commands::check::FmtArgs),
     /// Time saved by the build cache, the test cache and peer fetches.
     Stats(StatsArgs),
+    /// Show the recorded inputs of a cache key, or which inputs differ between two keys.
+    Explain(ExplainArgs),
     /// Export/import store entries through a directory (CI cache transfer).
     #[command(subcommand)]
     Cache(crate::commands::cache_transfer::CacheCommand),
@@ -175,9 +178,12 @@ pub struct SetupArgs {
     /// Store root; must be on the same volume as your projects. Default: `~/.naspeed`, or `<volume of cwd>/.naspeed` when run on another volume.
     #[arg(long)]
     pub store: Option<PathBuf>,
-    /// `build.jobs` written to ~/.cargo/config.toml.
-    #[arg(long, default_value_t = 4)]
-    pub jobs: u32,
+    /// `build.jobs` written to ~/.cargo/config.toml. Default: none written
+    /// (cargo runs one job per core and naspeed's memory admission decides
+    /// how many rustc run); a value of yours is kept, and one an earlier
+    /// setup wrote is removed (uninstall still restores your original).
+    #[arg(long)]
+    pub jobs: Option<u32>,
     /// Machine-wide rustc slots (default: logical cores).
     #[arg(long)]
     pub slots: Option<usize>,
@@ -222,6 +228,17 @@ pub struct StatsArgs {
     /// Machine-readable output.
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ExplainArgs {
+    /// A key (or unique prefix) from `NASPEED_LOG=info` output; give two to
+    /// see the fields that differ between them.
+    #[arg(num_args = 0..=2, value_name = "KEY")]
+    pub keys: Vec<String>,
+    /// Compare the two newest recorded keys of this crate (or build-script package).
+    #[arg(long = "crate", value_name = "NAME", conflicts_with = "keys")]
+    pub crate_name: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -349,6 +366,7 @@ pub fn run(args: Vec<OsString>) -> Result<u8> {
             commands::check::run_fmt(a)
         }
         SharedCommand::Stats(a) => commands::stats::run(a),
+        SharedCommand::Explain(a) => commands::explain::run(a),
         SharedCommand::WarmIncremental(a) => {
             Ok(crate::wrapper::incremental_warm::run(&a.program, &a.args).clamp(0, 255) as u8)
         }

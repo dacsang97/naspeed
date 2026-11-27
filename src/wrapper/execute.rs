@@ -19,10 +19,15 @@ use anyhow::{Context, Result, bail};
 use filetime::FileTime;
 use tracing::{debug, info, warn};
 
+use super::baked_paths;
 use super::build_script_run;
 use super::cache_key::{self, FsContents, KeyContext};
 use super::cacheability::{self, Cacheable, SourceKind, UnitKind};
+use super::check_mode::{self, CheckMode, Verdict};
+use super::executable;
 use super::extern_identity;
+use super::key_inputs::{self, KeyField, KeyRecord};
+use super::link_inputs::{self, LinkScope};
 use super::rustc_args::{self, RustcInvocation};
 use super::toolchain_fingerprint;
 use super::{Env, current_env, exit_code};
@@ -51,11 +56,20 @@ struct Job<'a> {
     store: Store,
     placeholders: Placeholders,
     tier1: String,
+    /// The fields `tier1` hashed, as `naspeed explain` shows them.
+    tier1_fields: Vec<KeyField>,
+    /// `key_inputs::unit_id` of this crate output, checkout-independent.
+    unit: String,
+    /// `NASPEED_CHECK` and the expanded rustc args it recompiles with.
+    check: Option<(CheckMode, Vec<OsString>)>,
     /// Expanded rustc args for an incremental warm-up after a hit
     /// (workspace crates compiled with `-C incremental` only).
     warm_args: Option<Vec<OsString>>,
     rust_action_cache: bool,
     crate_name: &'a str,
+    /// The toolchain's sysroot: link inputs under it are keyed by the
+    /// toolchain identity.
+    sysroot: std::path::PathBuf,
 }
 
 pub fn run(settings: &Settings, program: &Path, args: &[OsString]) -> Option<i32> {
@@ -73,7 +87,10 @@ pub fn run(settings: &Settings, program: &Path, args: &[OsString]) -> Option<i32
         &cwd,
         &env,
         &cargo_home,
-        settings.workspace_cache,
+        cacheability::Allow {
+            local: settings.workspace_cache,
+            executables: settings.executable_cache,
+        },
     ) {
         Ok(c) => c,
         Err(reason) => {
@@ -89,13 +106,10 @@ pub fn run(settings: &Settings, program: &Path, args: &[OsString]) -> Option<i32
     // ours is skipped only when one covers the crate's own sources.
     let (run_args, inv) = if local && !remaps_path(&inv, &cacheable.source_root) {
         remapped = args.to_vec();
-        for (from, to) in [
-            (&cacheable.source_root, REMAP_WORKSPACE),
-            (&cacheable.profile_dir, REMAP_TARGET),
-        ] {
-            remapped.push("--remap-path-prefix".into());
-            remapped.push(format!("{}={to}", from.display()).into());
-        }
+        remapped.extend(workspace_remap_args(
+            &cacheable.source_root,
+            &cacheable.profile_dir,
+        ));
         let inv = rustc_args::parse(&rustc_args::expand_response_files(&remapped, &cwd).ok()?);
         (remapped.as_slice(), inv)
     } else {
@@ -113,12 +127,20 @@ pub fn run(settings: &Settings, program: &Path, args: &[OsString]) -> Option<i32
     let toolchain = toolchain_fingerprint::resolve(program, &cwd, &env, &store.memo_dir())
         .inspect_err(|e| warn!("toolchain: {e:#}"))
         .ok()?;
+    // An executable's key needs the link command rustc prints to a file;
+    // a compiler without `--print KIND=PATH` links as if naspeed were absent.
+    if cacheable.kind == UnitKind::Executable
+        && !link_inputs::supports_print_to_path(&toolchain.version_verbose)
+    {
+        debug!(crate_name = ?inv.crate_name, "passthrough: rustc too old for --print link-args=PATH");
+        return None;
+    }
     let mut placeholders = Placeholders::new(&cacheable.profile_dir, &cargo_home);
     if local {
         placeholders = placeholders.with_workspace(&cacheable.source_root);
     }
     let memo = store.memo_dir();
-    let tier1 = cache_key::tier1(
+    let (tier1, tier1_fields) = cache_key::tier1_traced(
         &KeyContext {
             inv: &inv,
             cacheable: &cacheable,
@@ -145,6 +167,17 @@ pub fn run(settings: &Settings, program: &Path, args: &[OsString]) -> Option<i32
     let warm_args = (local && inv.incremental && settings.warm_incremental)
         .then(|| rustc_args::expand_response_files(run_args, &cwd).ok())
         .flatten();
+    let check = CheckMode::from_env().and_then(|mode| {
+        Some((
+            mode,
+            rustc_args::expand_response_files(run_args, &cwd).ok()?,
+        ))
+    });
+    let unit = key_inputs::unit_id(&[
+        "rustc",
+        &placeholders.encode(&cacheable.out_dir.to_string_lossy()),
+        &cacheable.output_stem,
+    ]);
     let rust_action_cache = settings.rust_action_cache
         && local
         && cacheable.kind == UnitKind::Library
@@ -160,9 +193,13 @@ pub fn run(settings: &Settings, program: &Path, args: &[OsString]) -> Option<i32
         store,
         placeholders,
         tier1,
+        tier1_fields,
+        unit,
+        check,
         warm_args,
         rust_action_cache,
         crate_name: inv.crate_name.as_deref().unwrap_or_default(),
+        sysroot: toolchain.sysroot.clone(),
     };
 
     if let Some(code) = job.try_hit() {
@@ -177,6 +214,7 @@ pub fn run(settings: &Settings, program: &Path, args: &[OsString]) -> Option<i32
     if let Some(code) = job.try_peer() {
         return Some(code);
     }
+    job.log_why_miss();
     Some(job.compile_and_store(&inv))
 }
 
@@ -187,7 +225,7 @@ impl Job<'_> {
             return None;
         }
         let client = PeerClient::new(&self.store, self.settings)?;
-        client.fetch(&self.tier1, &|manifest| {
+        let fetched = client.fetch(&self.tier1, &|manifest| {
             cache_key::tier2(
                 &self.tier1,
                 &manifest.env_deps,
@@ -195,8 +233,11 @@ impl Job<'_> {
                 &self.placeholders,
                 &self.cwd,
             )
-        })?;
-        self.try_hit()
+        });
+        match fetched {
+            Ok(key) => key.and_then(|_| self.try_hit()),
+            Err(e) => Some(crate::remote::peer_client::fail_required(&e)),
+        }
     }
 
     fn try_hit(&self) -> Option<i32> {
@@ -241,11 +282,103 @@ impl Job<'_> {
         }
         let restore_ms = restore_started.elapsed().as_millis() as u64;
         self.store.append_usage(&Record::Hit {
-            key,
+            key: key.clone(),
             saved_ms: entry.compile_ms.saturating_sub(restore_ms),
         });
         info!(crate_name = %entry.crate_name, "hit");
-        Some(0)
+        Some(self.check_hit(&entry, &key))
+    }
+
+    /// Check mode: recompile a sampled hit into a throwaway dir and compare
+    /// (see `check_mode`). Returns the exit code for cargo: 0, or 1 for a
+    /// mismatch under `NASPEED_CHECK=fail`.
+    fn check_hit(&self, entry: &Entry, key: &str) -> i32 {
+        let Some((mode, args)) = &self.check else {
+            return 0;
+        };
+        if !mode.sampled(key) {
+            return 0;
+        }
+        let ctx = check_mode::CheckContext {
+            settings: self.settings,
+            store: &self.store,
+            program: self.program,
+            args,
+            profile_dir: &self.cacheable.profile_dir,
+            workspace: (self.cacheable.source_kind == SourceKind::Local)
+                .then_some(self.cacheable.source_root.as_path()),
+            out_dir: &self.cacheable.out_dir,
+            executable: (self.cacheable.kind == UnitKind::Executable).then(|| {
+                (
+                    crate::platform::exe_name(&self.cacheable.output_stem),
+                    self.cacheable.output_stem.as_str(),
+                )
+            }),
+        };
+        let crate_name = &entry.crate_name;
+        match check_mode::verify(&ctx, &entry.outputs) {
+            Ok(Verdict::Same { compared }) => {
+                info!(%crate_name, %key, compared, "check: identical to a fresh compile");
+            }
+            Ok(Verdict::Skipped(why)) => {
+                info!(%crate_name, %key, why, "check: skipped");
+            }
+            Ok(Verdict::PathDependent { files }) => {
+                info!(%crate_name, %key, ?files, "check: differs only in outputs that embed a local path");
+            }
+            Ok(Verdict::Inconclusive { files }) => {
+                info!(%crate_name, %key, ?files, "check: inconclusive (incremental session names differ in length)");
+            }
+            Ok(Verdict::Mismatch { files }) => {
+                warn!(%crate_name, %key, ?files, "check: MISMATCH with a fresh compile");
+                eprintln!(
+                    "naspeed check: cached {crate_name} (key {key}) differs from a fresh compile: {}",
+                    files.join(", ")
+                );
+                if mode.fail {
+                    return 1;
+                }
+            }
+            Err(e) => warn!(%crate_name, %key, "check: not verified: {e:#}"),
+        }
+        0
+    }
+
+    /// Raw paths that make this crate's outputs checkout-specific.
+    fn baked_scope(&self) -> baked_paths::BakedScope<'_> {
+        baked_paths::BakedScope {
+            ph: &self.placeholders,
+            profile_dir: &self.cacheable.profile_dir,
+            checkout: (self.cacheable.source_kind == SourceKind::Local)
+                .then_some(self.cacheable.source_root.as_path()),
+        }
+    }
+
+    /// At info level, name the key inputs that changed since this unit was
+    /// last stored (nothing is computed when info logging is off).
+    fn log_why_miss(&self) {
+        key_inputs::log_miss(
+            &self.store,
+            &self.unit,
+            self.crate_name,
+            &self.tier1,
+            &self.tier1_fields,
+            || {
+                let deps = self
+                    .store
+                    .read_manifest(&self.tier1)
+                    .map(|m| m.env_deps)
+                    .unwrap_or_default();
+                cache_key::tier2_traced(
+                    &self.tier1,
+                    &deps,
+                    &self.env,
+                    &self.placeholders,
+                    &self.cwd,
+                )
+                .1
+            },
+        );
     }
 
     fn restore(
@@ -258,7 +391,7 @@ impl Job<'_> {
         let pid = std::process::id();
         let mut staged = Vec::with_capacity(outputs.len() + 1);
         let result = (|| -> Result<()> {
-            for o in outputs {
+            for (i, o) in outputs.iter().enumerate() {
                 let finished_library = is_finished_rust_library(&o.name);
                 if link_finished_libraries_only && !finished_library {
                     continue;
@@ -269,17 +402,25 @@ impl Job<'_> {
                 {
                     return Err(CorruptObject(o.object.clone()).into());
                 }
-                let mode = if self.rust_action_cache
-                    && self.settings.cow_mode == CowMode::Hardlink
-                    && !finished_library
+                let mode = if self.settings.cow_mode == CowMode::Hardlink
+                    && ((self.rust_action_cache && !finished_library)
+                        || self.cacheable.kind == UnitKind::Executable)
                 {
                     // Scratch object files may be opened for writing by
-                    // rustc on the next build. Only final files are aliases.
+                    // rustc on the next build, and the next link rewrites
+                    // an executable's files in place. Only final library
+                    // files are aliases.
                     CowMode::Auto
                 } else {
                     self.settings.cow_mode
                 };
-                let tmp = out_dir.join(format!(".naspeed-{pid}-{}", o.name));
+                // Bundle files (`app.dSYM/…`) are staged flat, then moved
+                // into their dirs.
+                let tmp = if o.name.contains('/') {
+                    out_dir.join(format!(".naspeed-{pid}-n{i}"))
+                } else {
+                    out_dir.join(format!(".naspeed-{pid}-{}", o.name))
+                };
                 let _ = std::fs::remove_file(&tmp);
                 let method = cow_copy::clone_or_copy(&object, &tmp, mode)
                     .with_context(|| format!("restore {}", o.name))?;
@@ -300,6 +441,12 @@ impl Job<'_> {
                 staged.push((tmp, out_dir.join(&dep.name)));
             }
             for (tmp, dst) in &staged {
+                if let Some(parent) = dst.parent()
+                    && parent != out_dir
+                {
+                    std::fs::create_dir_all(parent)
+                        .with_context(|| format!("create {}", parent.display()))?;
+                }
                 std::fs::rename(tmp, dst)
                     .with_context(|| format!("rename into {}", dst.display()))?;
             }
@@ -341,11 +488,19 @@ impl Job<'_> {
             eprintln!("naspeed: {e:#}");
             return 1;
         }
+        // An executable's link also prints the linker command line, which
+        // says what the link read (see `link_inputs`).
+        let printed = (self.cacheable.kind == UnitKind::Executable)
+            .then(|| TempFile(self.store.tmp_path("link-args")));
+        let mut run_args = self.args.to_vec();
+        if let Some(printed) = &printed {
+            run_args.extend(link_inputs::print_args(&printed.0));
+        }
         let started = SystemTime::now();
         let permit = jobserver::acquire(self.settings, self.args);
         debug!("rustc start");
         let rustc_started = Instant::now();
-        let output = run_teed_permitted(self.program, self.args, &[], Some(&permit));
+        let output = run_teed_permitted(self.program, &run_args, &[], Some(&permit));
         let compile_ms = rustc_started.elapsed().as_millis() as u64;
         debug!("rustc end");
         drop(permit);
@@ -360,7 +515,8 @@ impl Job<'_> {
         if code != 0 {
             return code;
         }
-        match self.store_outputs(inv, &output, started, compile_ms) {
+        let printed = printed.as_ref().map(|p| p.0.as_path());
+        match self.store_outputs(inv, &output, started, compile_ms, printed) {
             Ok(key) => {
                 info!(crate_name = ?inv.crate_name, %key, "miss stored");
                 if self.cacheable.kind == UnitKind::BuildScript
@@ -405,6 +561,7 @@ impl Job<'_> {
         output: &TeedOutput,
         started: SystemTime,
         compile_ms: u64,
+        printed_link: Option<&Path>,
     ) -> Result<String> {
         let (Some(stdout), Some(stderr)) = (&output.stdout, &output.stderr) else {
             bail!("rustc output is not UTF-8");
@@ -433,6 +590,13 @@ impl Job<'_> {
         for name in names {
             let path = out_dir.join(&name);
             let meta = std::fs::symlink_metadata(&path)?;
+            if self.cacheable.kind == UnitKind::Executable
+                && meta.is_dir()
+                && name == format!("{stem}.dSYM")
+            {
+                executable::collect_bundle(out_dir, &name, since, &mut pending)?;
+                continue;
+            }
             if !meta.file_type().is_file() {
                 bail!("unexpected non-file output {name}");
             }
@@ -463,7 +627,7 @@ impl Job<'_> {
                     || name.ends_with(".so")
                     || name.ends_with(".dll")
             }),
-            UnitKind::BuildScript => pending
+            UnitKind::BuildScript | UnitKind::Executable => pending
                 .iter()
                 .any(|(name, _, _)| *name == crate::platform::exe_name(stem)),
         };
@@ -502,8 +666,51 @@ impl Job<'_> {
                 }
             }
         }
-        if self.cacheable.source_kind == SourceKind::Local {
+        if self.cacheable.kind == UnitKind::Executable {
+            let incremental_dir = inv
+                .tokens
+                .iter()
+                .filter(|t| t.flag == "-C")
+                .find_map(|t| t.value.as_deref()?.to_str()?.strip_prefix("incremental="))
+                .map(|d| self.cwd.join(d));
+            let link = executable::read_link(
+                printed_link.context("no printed link command")?,
+                &LinkScope {
+                    cwd: &self.cwd,
+                    out_dir,
+                    stem,
+                    incremental_dir: incremental_dir.as_deref(),
+                    sysroot: &self.sysroot,
+                },
+                &self.placeholders,
+            )?;
+            executable::add_own_objects(&mut pending, out_dir, link.own_objects)?;
+            executable::check_size(&pending, self.settings.executable_cache_max_entry_mb)?;
+            let binary = out_dir.join(crate::platform::exe_name(stem));
+            baked_paths::key_baked_paths(
+                &mut env_deps,
+                &[binary.as_path()],
+                &self.env,
+                &self.baked_scope(),
+            )?;
+            env_deps.extend(link.deps);
+        } else if self.cacheable.source_kind == SourceKind::Local {
             check_workspace_entry_size(&pending, self.settings.workspace_cache_max_entry_mb)?;
+            if self.cacheable.kind == UnitKind::Library {
+                // The rlib (or proc-macro dylib) carries everything rustc
+                // wrote; the rmeta is a copy of its metadata.
+                let libraries: Vec<&Path> = pending
+                    .iter()
+                    .filter(|(name, ..)| !name.ends_with(".rmeta"))
+                    .map(|(_, path, _)| path.as_path())
+                    .collect();
+                baked_paths::key_baked_paths(
+                    &mut env_deps,
+                    &libraries,
+                    &self.env,
+                    &self.baked_scope(),
+                )?;
+            }
         }
         self.store.ensure_room(self.settings.min_free_disk_pct)?;
         let mut outputs = Vec::new();
@@ -523,7 +730,7 @@ impl Job<'_> {
                 mode,
             });
         }
-        let key = cache_key::tier2(
+        let (key, tier2_fields) = cache_key::tier2_traced(
             &self.tier1,
             &env_deps,
             &self.env,
@@ -570,6 +777,22 @@ impl Job<'_> {
         for (path, object) in &stamped {
             let _ = extern_identity::stamp(path, object);
         }
+        if self.cacheable.kind == UnitKind::Executable {
+            executable::drop_replaced(&self.store, &self.unit, &key);
+        }
+        key_inputs::write(
+            &self.store,
+            &KeyRecord {
+                version: key_inputs::RECORD_VERSION,
+                key: key.clone(),
+                tier1: self.tier1.clone(),
+                crate_name: entry.crate_name.clone(),
+                unit: self.unit.clone(),
+                created: entry.created,
+                tier1_fields: self.tier1_fields.clone(),
+                tier2_fields,
+            },
+        );
         self.store.append_usage(&Record::Miss {
             key: key.clone(),
             crate_name: entry.crate_name.clone(),
@@ -578,6 +801,17 @@ impl Job<'_> {
         });
         Ok(key)
     }
+}
+
+/// The `--remap-path-prefix` pair added to workspace crates so their
+/// artifacts (and keys) do not depend on the checkout or target path.
+pub(crate) fn workspace_remap_args(source_root: &Path, profile_dir: &Path) -> Vec<OsString> {
+    let mut out = Vec::with_capacity(4);
+    for (from, to) in [(source_root, REMAP_WORKSPACE), (profile_dir, REMAP_TARGET)] {
+        out.push("--remap-path-prefix".into());
+        out.push(format!("{}={to}", from.display()).into());
+    }
+    out
 }
 
 fn is_finished_rust_library(name: &str) -> bool {
@@ -640,6 +874,15 @@ fn check_workspace_entry_size(
         );
     }
     Ok(())
+}
+
+/// A file removed when dropped (the printed link command).
+struct TempFile(std::path::PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 #[derive(Debug)]

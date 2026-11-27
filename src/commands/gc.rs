@@ -41,7 +41,7 @@ pub fn run(args: GcArgs) -> Result<u8> {
             crate::ui_info!(format!("trimmed the store, {verb} {} logical", human(r.bytes_freed));
                 entries_before = r.entries_before, size_before = human(r.bytes_before),
                 entries_removed = r.entries_removed, objects_removed = r.objects_removed,
-                cap = format!("{cap_gb}GB"), max_age = format!("{age_days}d"));
+                key_records_removed = r.key_records_removed, cap = format!("{cap_gb}GB"), max_age = format!("{age_days}d"));
             let _note = crate::ui::indent();
             crate::ui_info!(
                 "blocks still cloned into target/ dirs stay allocated until those files go too"

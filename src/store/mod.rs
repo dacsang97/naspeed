@@ -315,9 +315,7 @@ impl Store {
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp = self
-            .tmp_dir()
-            .join(format!("o.{}.{}", std::process::id(), now_nanos()));
+        let tmp = self.tmp_path("o");
         // Hardlink mode still stores an independent copy: target files must
         // never share an inode with the objects they were built from.
         let mode = match self.cow_mode {
@@ -347,10 +345,18 @@ impl Store {
         Ok(())
     }
 
-    /// A fresh, unique path under `tmp/`.
+    /// A fresh, unique path under `tmp/`. The counter keeps two threads of
+    /// one process apart when the clock's resolution gives them the same
+    /// nanoseconds (it does on macOS): sharing a temp file would let one
+    /// thread rename the other's bytes into place under its own hash.
     pub fn tmp_path(&self, prefix: &str) -> PathBuf {
-        self.tmp_dir()
-            .join(format!("{prefix}.{}.{}", std::process::id(), now_nanos()))
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.tmp_dir().join(format!(
+            "{prefix}.{}.{}.{seq}",
+            std::process::id(),
+            now_nanos()
+        ))
     }
 
     /// True when the store's volume has less than `min_pct` percent free.

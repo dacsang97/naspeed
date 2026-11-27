@@ -1,5 +1,6 @@
 //! What each rustc job needed last time. After every compile the wrapper
-//! records the child's peak resident size, keyed by the job's shape (crate,
+//! records the peak footprint of the child's process tree (rustc and the
+//! linker it ran; see `tree_sampler`), keyed by the job's shape (crate,
 //! test harness or not, full build or metadata only, opt level). Admission
 //! reserves that much before the next run of the same job starts.
 //!
@@ -13,9 +14,16 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-/// Reserved for a job never seen before. Most crates need far less; the big
-/// ones are learned after their first build.
+/// Reserved for a job never seen before while too few jobs are known to
+/// say what is typical. Most crates need far less; the big ones are learned
+/// after their first build.
 pub const DEFAULT_ESTIMATE_BYTES: u64 = 512 * 1024 * 1024;
+/// With at least this many learned jobs, an unknown job reserves what 9 in
+/// 10 known jobs stay under (between the two bounds) instead of the default:
+/// a cold build of a new project is then not held to a few jobs at a time
+/// by 512 MiB reservations for crates that need 80 MiB.
+const TYPICAL_MIN_SAMPLES: i64 = 32;
+const TYPICAL_FLOOR_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Identity of a rustc job for memory purposes. `None` when the arguments
 /// carry no crate name (`rustc -vV` probes and the like).
@@ -66,20 +74,43 @@ fn open(config_dir: &Path) -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
-/// Learned peak for `key`, or the default when unknown or unreadable.
+/// Learned peak for `key`; for an unknown job the typical learned peak, or
+/// the default when too little is known or the database is unreadable.
 pub fn estimate(config_dir: &Path, key: Option<&str>) -> u64 {
-    key.and_then(|k| {
-        open(config_dir)
-            .ok()?
-            .query_row("SELECT peak_bytes FROM peaks WHERE key = ?1", [k], |r| {
-                r.get::<_, i64>(0)
-            })
-            .optional()
-            .ok()
-            .flatten()
-    })
-    .map(|b| b.max(0) as u64)
-    .unwrap_or(DEFAULT_ESTIMATE_BYTES)
+    let Ok(conn) = open(config_dir) else {
+        return DEFAULT_ESTIMATE_BYTES;
+    };
+    let known = key.and_then(|k| {
+        conn.query_row("SELECT peak_bytes FROM peaks WHERE key = ?1", [k], |r| {
+            r.get::<_, i64>(0)
+        })
+        .optional()
+        .ok()
+        .flatten()
+    });
+    match known {
+        Some(b) => b.max(0) as u64,
+        None => typical_peak(&conn).unwrap_or(DEFAULT_ESTIMATE_BYTES),
+    }
+}
+
+/// The 90th percentile of learned peaks, clamped to
+/// `[TYPICAL_FLOOR_BYTES, DEFAULT_ESTIMATE_BYTES]`.
+fn typical_peak(conn: &Connection) -> Option<u64> {
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM peaks", [], |r| r.get(0))
+        .ok()?;
+    if count < TYPICAL_MIN_SAMPLES {
+        return None;
+    }
+    let p90: i64 = conn
+        .query_row(
+            "SELECT peak_bytes FROM peaks ORDER BY peak_bytes LIMIT 1 OFFSET ?1",
+            [count * 9 / 10],
+            |r| r.get(0),
+        )
+        .ok()?;
+    Some((p90.max(0) as u64).clamp(TYPICAL_FLOOR_BYTES, DEFAULT_ESTIMATE_BYTES))
 }
 
 /// New stored peak: jump straight up to a bigger sample (under-reserving is
@@ -137,7 +168,8 @@ pub fn heaviest(config_dir: &Path, n: usize) -> Vec<(String, u64)> {
     .unwrap_or_default()
 }
 
-/// Peak resident size of a child that has been waited for.
+/// Peak resident size of a child that has been waited for: the fallback
+/// when the tree sampler read nothing (a job shorter than one look).
 ///
 /// Unix: `RUSAGE_CHILDREN` is the largest peak of all waited-for children
 /// of this process (and their waited-for descendants, so the linker rustc
@@ -219,6 +251,42 @@ mod tests {
         record(dir.path(), "y:lib:link:o0", 5000);
         let top = heaviest(dir.path(), 1);
         assert_eq!(top, vec![("y:lib:link:o0".to_owned(), 5000)]);
+    }
+
+    #[test]
+    fn unknown_jobs_reserve_the_typical_learned_peak() {
+        const MB: u64 = 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        // Too few known jobs: the default.
+        for i in 0..31 {
+            record(dir.path(), &format!("c{i}:lib:link:o0"), 100 * MB);
+        }
+        assert_eq!(
+            estimate(dir.path(), Some("new:lib:link:o0")),
+            DEFAULT_ESTIMATE_BYTES
+        );
+        // 40 jobs, 90% of them under 200 MiB: an unknown job reserves 200 MiB.
+        for i in 31..37 {
+            record(dir.path(), &format!("c{i}:lib:link:o0"), 200 * MB);
+        }
+        for i in 37..40 {
+            record(dir.path(), &format!("c{i}:lib:link:o0"), 3000 * MB);
+        }
+        assert_eq!(estimate(dir.path(), Some("new:lib:link:o0")), 200 * MB);
+        assert_eq!(estimate(dir.path(), None), 200 * MB);
+        // A known job keeps its own peak.
+        assert_eq!(estimate(dir.path(), Some("c39:lib:link:o0")), 3000 * MB);
+        // Never below the floor, never above the default.
+        let small = tempfile::tempdir().unwrap();
+        for i in 0..40 {
+            record(small.path(), &format!("c{i}:lib:link:o0"), MB);
+        }
+        assert_eq!(estimate(small.path(), None), TYPICAL_FLOOR_BYTES);
+        let big = tempfile::tempdir().unwrap();
+        for i in 0..40 {
+            record(big.path(), &format!("c{i}:lib:link:o0"), 4000 * MB);
+        }
+        assert_eq!(estimate(big.path(), None), DEFAULT_ESTIMATE_BYTES);
     }
 
     #[cfg(unix)]

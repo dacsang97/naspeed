@@ -52,7 +52,18 @@ fn main() {
             };
             let cc = override_cc.clone().unwrap_or_else(|| "cc".into());
             let mut cmd = Command::new(cc);
-            cmd.args(["-dynamiclib", "-O1", "-mmacosx-version-min=11.0"]);
+            // A fixed install name: ld64 otherwise records the absolute `-o`
+            // path, so every checkout embeds different bytes and the crate's
+            // cache key (which hashes OUT_DIR) never matches across paths.
+            // The library is only ever loaded through DYLD_INSERT_LIBRARIES,
+            // which ignores the install name.
+            cmd.args([
+                "-dynamiclib",
+                "-O1",
+                "-mmacosx-version-min=11.0",
+                "-install_name",
+                "naspeed_trace.lib",
+            ]);
             for a in &archs {
                 cmd.args(["-arch", a]);
             }

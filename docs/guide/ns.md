@@ -285,6 +285,12 @@ pointer initializers/TLS are outside this mode's supported contract.
 
 ## `ns dev`
 
+Startup and every Rust edit run one `cargo build` of the selected bins, with no
+separate `cargo check` pass before it: the build reports the same compile
+errors, and startup no longer compiles every dependency twice (metadata, then
+code). A failed build leaves the old processes serving and keeps tests from
+starting.
+
 `--bin` is repeatable and overrides configured selections. `--all` selects
 every project binary and cannot be combined with `--bin`. If neither is
 provided, `[dev].bins` is used; legacy `[dev].bin` remains supported. Arguments
@@ -358,7 +364,7 @@ If Cargo and Go marker files coexist at the same project root, set
 Cargo-only and return a direct error in a Go-only directory.
 
 For Cargo projects, `ns dev` keeps `target/` from growing without bound: cargo never
-deletes old artifacts on its own. Every cargo check and build it starts marks
+deletes old artifacts on its own. Every cargo build it starts marks
 the units cargo reports, fresh ones included, as used. Five minutes after
 start and then every 30 minutes, a background thread runs the
 `naspeed gc --targets` sweep on the project's profile dirs and prints what it

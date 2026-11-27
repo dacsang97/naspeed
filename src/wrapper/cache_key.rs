@@ -16,8 +16,10 @@ use anyhow::{Context, Result};
 
 use super::Env;
 use super::build_script_run::rerun_inputs;
-use super::cacheability::{Cacheable, SourceKind};
+use super::cacheability::{Cacheable, SourceKind, UnitKind};
 use super::extern_identity;
+use super::key_inputs::{self, KeyField};
+use super::link_inputs::{self, LINK_DEP, LINKER_ENV, LinkerQuery};
 use super::rustc_args::RustcInvocation;
 use super::toolchain_fingerprint::Toolchain;
 use crate::store::content_hash::{hash_dir, hash_dir_normalized, hash_file};
@@ -47,6 +49,10 @@ const DROPPED_CARGO_ENV: &[&str] = &[
     // Cargo never passes -C incremental to registry crates.
     "CARGO_INCREMENTAL",
     "CARGO_BUILD_INCREMENTAL",
+    // `<target dir>/tmp`, set for integration tests and benches only. It
+    // reaches the output only through `env!`, which rustc reports as an
+    // env-dep (keyed in tier 2, by raw value when the binary holds it).
+    "CARGO_TARGET_TMPDIR",
 ];
 const DROPPED_CARGO_ENV_PREFIXES: &[&str] = &[
     "CARGO_REGISTRIES_",
@@ -81,6 +87,8 @@ pub trait Contents {
     /// Content of a path a build script declared; directories leave out the
     /// `skip` names. A path that does not exist is a value, not an error.
     fn declared_path(&self, path: &Path, skip: &[&str]) -> Result<String>;
+    /// Identity of the linker (and SDK) an executable links with.
+    fn linker(&self, query: &LinkerQuery) -> Result<String>;
 }
 
 pub struct FsContents<'a> {
@@ -187,6 +195,10 @@ impl Contents for FsContents<'_> {
             .to_hex()
             .to_string())
     }
+
+    fn linker(&self, query: &LinkerQuery) -> Result<String> {
+        link_inputs::probe(query, self.memo_dir)
+    }
 }
 
 pub struct KeyContext<'a> {
@@ -214,6 +226,40 @@ impl KeyHasher {
     }
 }
 
+/// A `KeyHasher` that also keeps each field in the form `naspeed explain`
+/// shows (see `key_inputs::shown`): the label, and the value itself only
+/// for arguments, a short hash otherwise. The key is unchanged.
+pub struct TracedHasher {
+    hasher: KeyHasher,
+    fields: Vec<KeyField>,
+}
+
+impl Default for TracedHasher {
+    fn default() -> Self {
+        TracedHasher {
+            hasher: KeyHasher(blake3::Hasher::new()),
+            fields: Vec::new(),
+        }
+    }
+}
+
+impl TracedHasher {
+    pub fn field(&mut self, label: &str, value: &str) {
+        self.hasher.field(label, value);
+        key_inputs::record(&mut self.fields, label, value);
+    }
+
+    /// Hashed like `field`, but not recorded (e.g. the tier-1 key inside
+    /// tier 2, which is recorded on its own).
+    pub fn hash_only(&mut self, label: &str, value: &str) {
+        self.hasher.field(label, value);
+    }
+
+    pub fn finish(self) -> (String, Vec<KeyField>) {
+        (self.hasher.finish(), self.fields)
+    }
+}
+
 fn keep_cargo_env(name: &str) -> bool {
     name.starts_with("CARGO_")
         && !DROPPED_CARGO_ENV.contains(&name)
@@ -227,8 +273,13 @@ fn keep_extra_env(name: &str) -> bool {
 }
 
 pub fn tier1(ctx: &KeyContext, contents: &dyn Contents) -> Result<String> {
+    tier1_traced(ctx, contents).map(|(key, _)| key)
+}
+
+/// `tier1` plus the recorded fields it hashed.
+pub fn tier1_traced(ctx: &KeyContext, contents: &dyn Contents) -> Result<(String, Vec<KeyField>)> {
     let ph = ctx.placeholders;
-    let mut h = KeyHasher(blake3::Hasher::new());
+    let mut h = TracedHasher::default();
     h.field("version", KEY_VERSION);
     h.field("rustc", &ctx.toolchain.version_verbose);
     // Content identity, not the install path: keys match across home dirs.
@@ -330,13 +381,35 @@ pub fn tier1(ctx: &KeyContext, contents: &dyn Contents) -> Result<String> {
         }
     }
 
+    let executable = ctx.cacheable.kind == UnitKind::Executable;
+    if executable {
+        // What a link reads beyond the externs: the linker and SDK here,
+        // the transitive rlibs and other files in tier 2 (`link:` deps).
+        let target = link_inputs::target(ctx.inv, &ctx.toolchain.version_verbose)
+            .context("no target triple")?;
+        let linker = link_inputs::linker(ctx.inv, target);
+        h.field(
+            "linker",
+            &contents.linker(&LinkerQuery {
+                linker: &linker,
+                target,
+                cwd: ctx.cwd,
+                env: ctx.env,
+                sysroot: &ctx.toolchain.sysroot,
+            })?,
+        );
+    }
+
     for (name, value) in ctx.env {
-        if keep_cargo_env(name) || keep_extra_env(name) {
+        if keep_cargo_env(name)
+            || keep_extra_env(name)
+            || (executable && LINKER_ENV.contains(&name.as_str()))
+        {
             h.field(&format!("env:{name}"), &ph.encode(value));
         }
     }
 
-    Ok(h.0.finalize().to_hex().to_string())
+    Ok(h.finish())
 }
 
 /// Hash what a local crate's build script declared with `rerun-if-*`.
@@ -349,7 +422,7 @@ pub fn tier1(ctx: &KeyContext, contents: &dyn Contents) -> Result<String> {
 /// the rest of the store remains valid; a crate declaring something gets a
 /// new key from these fields.
 fn hash_declared_inputs(
-    h: &mut KeyHasher,
+    h: &mut TracedHasher,
     ctx: &KeyContext,
     contents: &dyn Contents,
     out_dir: &Path,
@@ -407,28 +480,72 @@ fn target_dir_name(declared: &Path, profile_dir: &Path) -> Option<String> {
 /// Prefix of manifest entries that are source files (local crates).
 pub const FILE_DEP: &str = "file:";
 
+/// Prefix of an executable's env-dep whose value named a local path when it
+/// was stored (`env!("CARGO_MANIFEST_DIR")`, `CARGO_BIN_EXE_<name>`,
+/// `CARGO_TARGET_TMPDIR`, `OUT_DIR`). The binary holds that absolute path and
+/// uses it at run time (a test harness reads fixtures there or runs that
+/// binary), so it is keyed by its raw value: such an executable hits only in
+/// the checkout and target dir it was linked for.
+pub const PATH_ENV_DEP: &str = "env-path:";
+
+/// Prefix of a dep for a local path an output holds without the crate
+/// reading it from an env-dep (the checkout root, written by a proc-macro
+/// or into generated code). The value is placeholder-encoded and keyed
+/// decoded, so the output hits only in the checkout it names. See
+/// `baked_paths`.
+pub const BAKED_PATH_DEP: &str = "baked-path:";
+
 /// Tier 2: tier 1 plus the current (placeholder-encoded) value of every
 /// variable the crate read through `env!`/`option_env!`, and for local
 /// crates the current content of every source file rustc read last time
-/// (`file:<path>`, relative to `cwd` or placeholder-encoded).
+/// (`file:<path>`, relative to `cwd` or placeholder-encoded), and for
+/// executables every file the link read last time (`link:<path>`) and the
+/// raw value of env-deps that named a local path (`env-path:<name>`).
 ///
 /// Direct mode: rustc's set of read files is a
 /// function of the content of the files it read, so if every one of them
 /// is unchanged the compile is unchanged; any edit that pulls in a new
 /// file (`mod x;`, `include!`) changes a listed file and misses.
 pub fn tier2(tier1: &str, deps: &[String], env: &Env, ph: &Placeholders, cwd: &Path) -> String {
+    tier2_traced(tier1, deps, env, ph, cwd).0
+}
+
+/// `tier2` plus the recorded fields it hashed (the tier-1 key itself is
+/// left out of them: it is recorded on its own).
+pub fn tier2_traced(
+    tier1: &str,
+    deps: &[String],
+    env: &Env,
+    ph: &Placeholders,
+    cwd: &Path,
+) -> (String, Vec<KeyField>) {
     let mut deps: Vec<&String> = deps.iter().collect();
     deps.sort();
     deps.dedup();
-    let mut h = KeyHasher(blake3::Hasher::new());
-    h.field("version", KEY_VERSION);
-    h.field("tier1", tier1);
+    let mut h = TracedHasher::default();
+    h.hash_only("version", KEY_VERSION);
+    h.hash_only("tier1", tier1);
     for dep in deps {
         if let Some(path) = dep.strip_prefix(FILE_DEP) {
             let content = hash_file(&cwd.join(ph.decode(path)))
                 .map(|x| x.to_hex().to_string())
                 .unwrap_or_else(|_| "\0missing".into());
             h.field(dep, &content);
+            continue;
+        }
+        if let Some(path) = dep.strip_prefix(LINK_DEP) {
+            h.field(dep, &link_inputs::link_dep_content(path, ph, cwd));
+            continue;
+        }
+        if let Some(encoded) = dep.strip_prefix(BAKED_PATH_DEP) {
+            h.field(dep, &ph.decode(encoded));
+            continue;
+        }
+        if let Some(name) = dep.strip_prefix(PATH_ENV_DEP) {
+            match env.get(name) {
+                Some(value) => h.field(dep, value),
+                None => h.field(&format!("env-dep-unset:{name}"), ""),
+            }
             continue;
         }
         // Windows names are case-insensitive and `Env` keys are upper-cased
@@ -438,12 +555,13 @@ pub fn tier2(tier1: &str, deps: &[String], env: &Env, ph: &Placeholders, cwd: &P
         } else {
             dep.clone()
         };
-        match env.get(name.as_str()) {
-            Some(value) => h.field(&format!("env-dep:{dep}"), &ph.encode(value)),
-            None => h.field(&format!("env-dep-unset:{dep}"), ""),
-        }
+        let (label, value) = match env.get(name.as_str()) {
+            Some(value) => (format!("env-dep:{dep}"), ph.encode(value)),
+            None => (format!("env-dep-unset:{dep}"), String::new()),
+        };
+        h.field(&label, &value);
     }
-    h.0.finalize().to_hex().to_string()
+    h.finish()
 }
 
 /// Source files from the first rule of a `.d` file (`target: a.rs b.rs`),
@@ -494,8 +612,14 @@ pub fn env_dep_names(dep_info: &str) -> Vec<String> {
 }
 
 #[cfg(test)]
+mod flip_tests;
+
+#[cfg(test)]
 mod tests {
-    use super::super::cacheability::{check, tests::fixture};
+    use super::super::cacheability::{
+        check,
+        tests::{REGISTRY, fixture},
+    };
     use super::super::rustc_args::parse;
     use super::*;
     use std::path::PathBuf;
@@ -531,6 +655,9 @@ mod tests {
         fn declared_path(&self, path: &Path, _: &[&str]) -> Result<String> {
             Ok(format!("declared:{}", path.display()))
         }
+        fn linker(&self, query: &LinkerQuery) -> Result<String> {
+            Ok(format!("linker:{:?}:{}", query.linker, query.target))
+        }
     }
 
     #[test]
@@ -564,7 +691,7 @@ mod tests {
         edit(&mut args, &mut env);
         let home = Path::new("/home/dev/.cargo");
         let inv = parse(&args);
-        let c = check(Path::new("rustc"), &inv, &cwd, &env, home, false).expect("cacheable");
+        let c = check(Path::new("rustc"), &inv, &cwd, &env, home, REGISTRY).expect("cacheable");
         let ph = Placeholders::new(&c.profile_dir, home);
         let contents = FakeContents {
             ph: ph.clone(),
@@ -682,7 +809,7 @@ mod tests {
         let (args, env, cwd) = fixture("serde_derive_ta");
         let home = Path::new("/home/dev/.cargo");
         let inv = parse(&args);
-        let c = check(Path::new("rustc"), &inv, &cwd, &env, home, false).unwrap();
+        let c = check(Path::new("rustc"), &inv, &cwd, &env, home, REGISTRY).unwrap();
         let ph = Placeholders::new(&c.profile_dir, home);
         let ctx = KeyContext {
             inv: &inv,
@@ -749,6 +876,31 @@ mod tests {
         assert_ne!(a, b);
         std::fs::write(dir.path().join("src/gone.rs"), "").unwrap();
         assert_ne!(b, tier2("t1", &deps, &env, &ph, dir.path()));
+    }
+
+    #[test]
+    fn path_env_deps_of_executables_are_keyed_raw() {
+        let ph_a = Placeholders::new(Path::new("/a/target/debug"), Path::new("/h/.cargo"))
+            .with_workspace(Path::new("/a"));
+        let ph_b = Placeholders::new(Path::new("/b/target/debug"), Path::new("/h/.cargo"))
+            .with_workspace(Path::new("/b"));
+        let env = |root: &str| -> Env {
+            [("CARGO_MANIFEST_DIR".to_owned(), format!("{root}/crates/x"))]
+                .into_iter()
+                .collect()
+        };
+        // Placeholder-encoded (libraries): the same in both checkouts.
+        let deps = vec!["CARGO_MANIFEST_DIR".to_owned()];
+        assert_eq!(
+            tier2("t1", &deps, &env("/a"), &ph_a, Path::new("/a")),
+            tier2("t1", &deps, &env("/b"), &ph_b, Path::new("/b"))
+        );
+        // Raw (an executable that baked the path in): differs.
+        let raw = vec![format!("{PATH_ENV_DEP}CARGO_MANIFEST_DIR")];
+        let a = tier2("t1", &raw, &env("/a"), &ph_a, Path::new("/a"));
+        assert_ne!(a, tier2("t1", &raw, &env("/b"), &ph_b, Path::new("/b")));
+        assert_eq!(a, tier2("t1", &raw, &env("/a"), &ph_a, Path::new("/a")));
+        assert_ne!(a, tier2("t1", &raw, &Env::new(), &ph_a, Path::new("/a")));
     }
 
     #[test]

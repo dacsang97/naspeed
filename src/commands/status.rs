@@ -48,7 +48,10 @@ fn memory_lines(settings: &Settings) {
     let _mem = crate::ui::indent();
     let dir = settings.slots_dir();
     let running = admission::live_reservations(&dir, settings.slots, None);
-    let reserved = admission::outstanding(&running, memory_probe::process_rss_bytes);
+    let reserved = admission::outstanding(
+        &running,
+        crate::jobserver::process_tree::tree_footprint_bytes,
+    );
     let available = memory_probe::available_bytes().map_or("unknown".to_owned(), human);
     let total = memory_probe::total_bytes().map_or("unknown".to_owned(), human);
     if memory_probe::under_pressure() {
@@ -151,6 +154,10 @@ pub fn run(args: StatusArgs) -> Result<u8> {
         let objects = tree_usage(&store.objects_dir());
         crate::ui_info!("entries"; count = entries);
         usage_line("objects", &objects);
+        let key_records = tree_usage(&crate::wrapper::key_inputs::dir(&store));
+        if key_records.files > 0 {
+            usage_line("key records (naspeed explain)", &key_records);
+        }
         // Action-engine split: canonical artifact bytes vs view/staging
         // scratch vs the physical total on disk.
         let su = store_usage(root);

@@ -99,6 +99,9 @@ fn three_checkouts_reuse_one_verified_library_and_keep_edits_private() {
                 .env("NASPEED_CONFIG_DIR", root.join("config"))
                 .env("NASPEED_STORE", &store)
                 .env("NASPEED_RUST_ACTION_CACHE", "1")
+                // This test counts library actions only; binaries have
+                // their own tests (tests/executable_cache.rs).
+                .env("NASPEED_EXECUTABLE_CACHE", "0")
                 .env("NASPEED_COW_MODE", "hardlink")
                 .env("NASPEED_MIN_FREE_DISK_PCT", "0")
                 .env("NASPEED_MIN_FREE_MEM_MB", "0")

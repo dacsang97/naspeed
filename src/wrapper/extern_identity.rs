@@ -56,6 +56,19 @@ pub fn identity(path: &Path) -> io::Result<String> {
     Ok(hash)
 }
 
+/// `identity` for a file the caller already opened (and checked): a miss
+/// of the memo hashes `file` rather than opening `path` again.
+pub fn identity_of_open(path: &Path, file: std::fs::File) -> io::Result<String> {
+    if let Some(hash) = memoised(path) {
+        return Ok(hash);
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(file)?;
+    let hash = hasher.finalize().to_hex().to_string();
+    let _ = stamp(path, &hash);
+    Ok(hash)
+}
+
 /// Marks files naspeed restored from the store (not ones rustc wrote), so
 /// `purge` can find exactly those.
 pub const PLACED_XATTR: &str = "user.naspeed.placed";

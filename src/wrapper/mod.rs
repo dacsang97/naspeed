@@ -1,12 +1,18 @@
 //! Wrapper mode: `naspeed <rustc> <args…>` as invoked by cargo through
 //! `build.rustc-wrapper`.
 
+pub mod baked_paths;
 pub mod build_script_run;
 pub mod cache_key;
 pub mod cacheability;
+pub mod check_executable;
+pub mod check_mode;
+pub mod executable;
 pub mod execute;
 pub mod extern_identity;
 pub mod incremental_warm;
+pub mod key_inputs;
+pub mod link_inputs;
 pub mod rustc_args;
 pub mod toolchain_fingerprint;
 
