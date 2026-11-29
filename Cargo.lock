@@ -1050,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "naspeed"
-version = "0.13.4"
+version = "0.13.5"
 dependencies = [
  "ansi-to-tui",
  "anyhow",

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.5](https://github.com/dacsang97/naspeed/compare/v0.13.4...v0.13.5) - 2026-11-29
+
+### Added
+
+- *(dev)* auto-restart apps that exit nonzero ([#60](https://github.com/dacsang97/naspeed/pull/60))
+
+### Other
+
+- *(dev)* rustfmt crash-restart lines ([#62](https://github.com/dacsang97/naspeed/pull/62))
+
 ## [0.13.4](https://github.com/dacsang97/naspeed/compare/v0.13.3...v0.13.4) - 2026-11-27
 
 ### Fixed
