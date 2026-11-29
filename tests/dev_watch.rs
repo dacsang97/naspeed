@@ -251,7 +251,11 @@ fn dev_loop_rebuilds_restarts_and_cleans_up() {
     let crashed = dev.app_pid();
     // SAFETY: killing our own dev app; SIGKILL avoids graceful-exit handling.
     unsafe { libc::kill(crashed, libc::SIGKILL) };
-    dev.wait_log("exited (signal: 9 (SIGKILL)); restarting", 1, Duration::from_secs(15));
+    dev.wait_log(
+        "exited (signal: 9 (SIGKILL)); restarting",
+        1,
+        Duration::from_secs(15),
+    );
     dev.wait_log("[ns] started hello-server", 4, Duration::from_secs(30));
     dev.wait_body("hello v3-env", Duration::from_secs(10));
     assert!(dev.app_pid() != crashed && !pid_alive(crashed));
