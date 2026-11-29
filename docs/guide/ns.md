@@ -55,7 +55,11 @@ them per binary. Source changes build the selected binaries once, then restart
 only apps whose package or dependency changed. Manifest changes affect every
 selected app. An app's own environment file restarts only that app; another
 watched runtime file restarts all selected apps. A failed build keeps existing
-processes alive. Files observed during the cycle run in the next cycle.
+processes alive. Files observed during the cycle run in the next cycle. An app
+that exits nonzero restarts itself after a short backoff (1s up to 30s), so a
+crash from inputs the watcher cannot see - a sub-watch generated file, a
+script, an editor fix the watcher missed - recovers without restarting
+`ns dev`; a clean exit waits for the next change.
 
 ### Go projects
 
