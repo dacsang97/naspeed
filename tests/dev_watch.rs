@@ -246,8 +246,18 @@ fn dev_loop_rebuilds_restarts_and_cleans_up() {
     assert_ne!(dev.app_pid(), pid_before);
     assert!(!pid_alive(pid_before), "old server must be gone");
 
+    // A crashed app restarts automatically without any file change, so a
+    // failure outside the watched inputs still recovers.
+    let crashed = dev.app_pid();
+    // SAFETY: killing our own dev app; SIGKILL avoids graceful-exit handling.
+    unsafe { libc::kill(crashed, libc::SIGKILL) };
+    dev.wait_log("exited (signal: 9 (SIGKILL)); restarting", 1, Duration::from_secs(15));
+    dev.wait_log("[ns] started hello-server", 4, Duration::from_secs(30));
+    dev.wait_body("hello v3-env", Duration::from_secs(10));
+    assert!(dev.app_pid() != crashed && !pid_alive(crashed));
+
     // An event storm (200 new files at once) causes exactly one rebuild.
-    dev.wait_log("[ns] started hello-server", 4, Duration::from_secs(10));
+    dev.wait_log("[ns] started hello-server", 5, Duration::from_secs(10));
     let (builds, starts) = (
         dev.count("; building hello-server"),
         dev.count("[ns] started"),

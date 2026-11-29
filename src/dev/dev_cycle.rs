@@ -120,7 +120,9 @@ impl DevLoop {
         affected.extend(
             self.apps
                 .iter()
-                .filter(|(_, slot)| slot.binary.is_none())
+                // Never-built apps start here; crashed apps (`pid() == None`)
+                // come back on the next successful build too.
+                .filter(|(_, slot)| slot.binary.is_none() || slot.pid().is_none())
                 .map(|(bin, _)| bin.clone()),
         );
         self.restart(&affected, started)?;
@@ -206,7 +208,9 @@ impl DevLoop {
         affected.extend(
             self.apps
                 .iter()
-                .filter(|(_, slot)| slot.binary.is_none())
+                // Never-built apps start here; crashed apps come back on the
+                // next successful build too.
+                .filter(|(_, slot)| slot.binary.is_none() || slot.pid().is_none())
                 .map(|(bin, _)| bin.clone()),
         );
         if affected.is_empty() {
