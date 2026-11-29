@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
@@ -19,7 +19,18 @@ pub struct AppSlot {
     readers: Vec<JoinHandle<()>>,
     bus: LogBus,
     colorize: bool,
+    /// Consecutive crash restarts; reset when a process starts successfully.
+    crash_streak: u32,
+    /// When the next automatic retry after a nonzero exit may run.
+    retry_at: Option<Instant>,
 }
+
+/// First automatic retry delay after an app exits nonzero.
+pub const CRASH_RETRY_MIN: Duration = Duration::from_secs(1);
+/// The retry delay stops growing here; retries continue at this interval so a
+/// crash that becomes healthy after an outside fix (own watcher, editor,
+/// generated code) recovers without a manual restart.
+pub const CRASH_RETRY_MAX: Duration = Duration::from_secs(30);
 
 impl AppSlot {
     pub fn new(settings: AppSettings, bus: LogBus, colorize: bool) -> AppSlot {
@@ -30,7 +41,25 @@ impl AppSlot {
             readers: Vec::new(),
             bus,
             colorize,
+            crash_streak: 0,
+            retry_at: None,
         }
+    }
+
+    /// Schedules the next automatic restart after a nonzero exit or a failed
+    /// spawn; returns the delay. Doubles from `CRASH_RETRY_MIN`, capped at
+    /// `CRASH_RETRY_MAX`.
+    pub fn queue_crash_retry(&mut self) -> Duration {
+        self.crash_streak = self.crash_streak.saturating_add(1);
+        let shift = self.crash_streak.saturating_sub(1).min(5);
+        let delay = CRASH_RETRY_MIN.saturating_mul(1 << shift).min(CRASH_RETRY_MAX);
+        self.retry_at = Some(Instant::now() + delay);
+        delay
+    }
+
+    /// Whether the scheduled crash retry is due.
+    pub fn retry_due(&self) -> bool {
+        self.retry_at.is_some_and(|at| Instant::now() >= at)
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -75,6 +104,8 @@ impl AppSlot {
         self.child = Some(child);
         self.bus
             .status(self.settings.bin.clone(), AppState::Running { pid });
+        self.crash_streak = 0;
+        self.retry_at = None;
         Ok(pid)
     }
 
@@ -92,6 +123,7 @@ impl AppSlot {
     }
 
     pub fn stop(&mut self, grace: Duration) {
+        self.retry_at = None;
         if let Some(mut child) = self.child.take() {
             child.stop(grace);
             self.bus

@@ -91,7 +91,14 @@ impl DevLoop {
                         status_line::ms(since_change.elapsed())
                     ),
                 ),
-                Err(err) => status_line::error(&self.bus, format!("{err:#}")),
+                Err(err) => {
+                    status_line::error(&self.bus, format!("{err:#}"));
+                    let delay = slot.queue_crash_retry();
+                    status_line::warn(
+                        &self.bus,
+                        format!("retrying {bin} in {}", status_line::ms(delay)),
+                    );
+                }
             }
         }
         Ok(())
@@ -101,16 +108,41 @@ impl DevLoop {
         for slot in self.apps.values_mut() {
             if let Some(status) = slot.try_wait()? {
                 let code = status.code();
-                status_line::warn(
-                    &self.bus,
-                    format!(
-                        "{} exited ({status}); waiting for changes",
-                        slot.settings.bin
-                    ),
-                );
+                if code == Some(0) {
+                    // A clean exit ends the app's session; edits wake it again.
+                    status_line::warn(
+                        &self.bus,
+                        format!(
+                            "{} exited ({status}); waiting for changes",
+                            slot.settings.bin
+                        ),
+                    );
+                } else {
+                    let delay = slot.queue_crash_retry();
+                    status_line::warn(
+                        &self.bus,
+                        format!(
+                            "{} exited ({status}); restarting in {}",
+                            slot.settings.bin,
+                            status_line::ms(delay)
+                        ),
+                    );
+                }
                 self.bus
                     .status(slot.settings.bin.clone(), AppState::Crashed { code });
             }
+        }
+        // Automatic retries for crashed apps: the exit may come from code the
+        // watcher cannot see (own sub-watchers, scripts, generated files), so
+        // keep retrying until a start succeeds or a stop request clears it.
+        let due: BTreeSet<String> = self
+            .apps
+            .iter()
+            .filter(|(_, slot)| slot.binary.is_some() && slot.retry_due())
+            .map(|(bin, _)| bin.clone())
+            .collect();
+        if !due.is_empty() && !shutdown_requested() {
+            self.restart(&due, Instant::now())?;
         }
         if let Some(tests) = self.tests.as_mut()
             && tests.poll()?.is_some()
