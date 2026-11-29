@@ -52,7 +52,9 @@ impl AppSlot {
     pub fn queue_crash_retry(&mut self) -> Duration {
         self.crash_streak = self.crash_streak.saturating_add(1);
         let shift = self.crash_streak.saturating_sub(1).min(5);
-        let delay = CRASH_RETRY_MIN.saturating_mul(1 << shift).min(CRASH_RETRY_MAX);
+        let delay = CRASH_RETRY_MIN
+            .saturating_mul(1 << shift)
+            .min(CRASH_RETRY_MAX);
         self.retry_at = Some(Instant::now() + delay);
         delay
     }
