@@ -153,6 +153,15 @@ impl DevSession {
 
 impl Drop for DevSession {
     fn drop(&mut self) {
+        // Kill the detached stdout holders from the orphan scenario first;
+        // they keep the app's pipe open and would linger for minutes.
+        let log = self.log();
+        for line in log.lines() {
+            if let Some(Ok(pid)) = line.strip_prefix("orphan pid ").map(str::parse::<i32>) {
+                // SAFETY: pid came from a hook in our own fixture app.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
         // Never leave a server behind when an assertion fails mid-scenario.
         if self.child.try_wait().ok().flatten().is_none() {
             // SAFETY: signalling our own child.
@@ -246,6 +255,21 @@ fn dev_loop_rebuilds_restarts_and_cleans_up() {
     assert_ne!(dev.app_pid(), pid_before);
     assert!(!pid_alive(pid_before), "old server must be gone");
 
+    // A detached writer holding the app's stdout open after the app dies must
+    // not stall the loop: the crash below is still detected and restarted,
+    // and shutdown stays responsive while the pipe has no EOF.
+    //
+    // The hook lives behind an .env flag, so enabling it only restarts.
+    let builds = dev.count("; building hello-server");
+    std::fs::write(ws.join(".env"), "GREETING_SUFFIX=-env\nORPHAN_STDOUT=1\n").unwrap();
+    dev.wait_log("[ns] started hello-server", 5, Duration::from_secs(30));
+    dev.wait_log("orphan pid", 1, Duration::from_secs(10));
+    assert_eq!(
+        dev.count("; building hello-server"),
+        builds,
+        "an .env change must not rebuild"
+    );
+
     // A crashed app restarts automatically without any file change, so a
     // failure outside the watched inputs still recovers.
     let crashed = dev.app_pid();
@@ -256,12 +280,12 @@ fn dev_loop_rebuilds_restarts_and_cleans_up() {
         1,
         Duration::from_secs(15),
     );
-    dev.wait_log("[ns] started hello-server", 4, Duration::from_secs(30));
+    dev.wait_log("[ns] started hello-server", 6, Duration::from_secs(30));
     dev.wait_body("hello v3-env", Duration::from_secs(10));
     assert!(dev.app_pid() != crashed && !pid_alive(crashed));
 
     // An event storm (200 new files at once) causes exactly one rebuild.
-    dev.wait_log("[ns] started hello-server", 5, Duration::from_secs(10));
+    dev.wait_log("[ns] started hello-server", 6, Duration::from_secs(10));
     let (builds, starts) = (
         dev.count("; building hello-server"),
         dev.count("[ns] started"),
