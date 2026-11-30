@@ -9,8 +9,8 @@ use anyhow::{Context, Result, bail};
 
 use super::DevArgs;
 use super::toolchain::DevToolchain;
-use crate::project::ns_config::{DevConfig, LogDir};
-use crate::project::{Project, WorkspaceGraph};
+use crate::project::ns_config::{AppConfig, DevConfig, LogDir, ReloadMode};
+use crate::project::Project;
 
 pub struct Settings {
     pub root: PathBuf,
@@ -35,10 +35,29 @@ pub struct Settings {
 #[derive(Debug, Clone)]
 pub struct AppSettings {
     pub bin: String,
-    pub owner: String,
-    pub args: Vec<String>,
+    pub target: AppTarget,
     pub env_file: Option<PathBuf>,
     pub ports: Vec<u16>,
+}
+
+#[derive(Debug, Clone)]
+pub enum AppTarget {
+    Binary { owner: String, args: Vec<String> },
+    External { argv: Vec<String>, cwd: PathBuf },
+}
+
+impl AppSettings {
+    pub fn owner(&self) -> Option<&str> {
+        match &self.target {
+            AppTarget::Binary { owner, .. } => Some(owner),
+            AppTarget::External { .. } => None,
+        }
+    }
+
+
+    pub fn is_external(&self) -> bool {
+        matches!(self.target, AppTarget::External { .. })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,15 +90,23 @@ impl Settings {
         if all && !cli_bins.is_empty() {
             bail!("--all cannot be used with --bin");
         }
-        let bins = resolve_bins(graph, cli_bins, all, cfg.bin.as_deref(), &cfg.bins)?;
+        let available = available_apps(
+            graph
+                .bins()
+                .into_iter()
+                .map(|(_, bin)| bin.to_string()),
+            cfg,
+        );
+        let bins = resolve_app_names(available, cli_bins, all, cfg.bin.as_deref(), &cfg.bins)?;
         if !cli_args.is_empty() && bins.len() != 1 {
-            bail!("arguments after -- require exactly one selected binary");
+            bail!("arguments after -- require exactly one selected application");
         }
-        for name in cfg.apps.keys() {
-            if graph.bin_owner(name).is_none() {
+        validate_app_configs(cfg, &graph.root, |name, app| {
+            if app.command.is_none() && graph.bin_owner(name).is_none() {
                 bail!("[dev.apps.{name}] does not name a workspace binary");
             }
-        }
+            Ok(())
+        })?;
         let root = graph.root.clone();
         let mut watch_files: Vec<PathBuf> = [
             "Cargo.toml",
@@ -89,11 +116,14 @@ impl Settings {
         ]
         .map(PathBuf::from)
         .into();
-        let apps = resolve_apps(bins, cfg, &root, &mut watch_files, cli_args, |bin| {
+        let apps = resolve_apps(bins, cfg, &root, &mut watch_files, cli_args, |bin, app| {
+            if app.is_some_and(|app| app.command.is_some()) {
+                return Ok(None);
+            }
             graph
                 .bin_owner(bin)
                 .with_context(|| format!("no workspace binary named {bin:?}"))
-                .map(|owner| owner.name.clone())
+                .map(|owner| Some(owner.name.clone()))
         })?;
         let watch_dirs = if cfg.watch.is_empty() {
             graph
@@ -153,27 +183,40 @@ impl Settings {
         if all && !cli_bins.is_empty() {
             bail!("--all cannot be used with --bin");
         }
-        let bins = resolve_bin_names(
-            go.graph.bin_names(),
+        let available = available_apps(go.graph.bin_names().into_iter(), cfg);
+        let bins = resolve_app_names(
+            available,
             cli_bins,
             all,
             cfg.bin.as_deref(),
             &cfg.bins,
         )?;
         if !cli_args.is_empty() && bins.len() != 1 {
-            bail!("arguments after -- require exactly one selected binary");
+            bail!("arguments after -- require exactly one selected application");
         }
-        for (name, app) in &cfg.apps {
-            go.graph.bin_owner(name, app.package.as_deref())?;
-        }
+        validate_app_configs(cfg, go.graph.root(), |name, app| {
+            if app.command.is_none() {
+                go.graph.bin_owner(name, app.package.as_deref())?;
+            }
+            Ok(())
+        })?;
         let root = go.graph.root().to_path_buf();
         let mut watch_files = go.graph.watch_files();
-        let apps = resolve_apps(bins, cfg, &root, &mut watch_files, cli_args, |bin| {
-            go.graph.bin_owner(
-                bin,
-                cfg.apps.get(bin).and_then(|app| app.package.as_deref()),
-            )
-        })?;
+        let apps = resolve_apps(
+            bins,
+            cfg,
+            &root,
+            &mut watch_files,
+            cli_args,
+            |bin, app| {
+                if app.is_some_and(|app| app.command.is_some()) {
+                    return Ok(None);
+                }
+                go.graph
+                    .bin_owner(bin, app.and_then(|app| app.package.as_deref()))
+                    .map(Some)
+            },
+        )?;
         let go_auto_watch = cfg.watch.is_empty();
         let watch_dirs = if go_auto_watch {
             go.graph.watch_dirs()
@@ -232,14 +275,14 @@ fn resolve_apps(
     root: &Path,
     watch_files: &mut Vec<PathBuf>,
     cli_args: Vec<String>,
-    mut owner: impl FnMut(&str) -> Result<String>,
+    mut owner: impl FnMut(&str, Option<&AppConfig>) -> Result<Option<String>>,
 ) -> Result<Vec<AppSettings>> {
     let mut used_ports = BTreeMap::new();
     let mut cli_args = (!cli_args.is_empty()).then_some(cli_args);
     bins.into_iter()
         .map(|bin| {
-            let owner = owner(&bin)?;
             let override_cfg = cfg.apps.get(&bin);
+            let owner = owner(&bin, override_cfg)?;
             let env_file = override_cfg
                 .and_then(|app| app.env_file.clone())
                 .or_else(|| cfg.env_file.clone());
@@ -256,15 +299,32 @@ fn resolve_apps(
                     bail!("port {port} is assigned to both {other} and {bin}");
                 }
             }
-            let app_args = cli_args.take().unwrap_or_else(|| {
-                override_cfg
-                    .and_then(|app| app.args.clone())
-                    .unwrap_or_else(|| cfg.args.clone())
-            });
+            let target = match override_cfg.and_then(|app| app.command.clone()) {
+                Some(argv) => {
+                    if cli_args.is_some() {
+                        bail!("arguments after -- cannot be used with external application {bin:?}");
+                    }
+                    AppTarget::External {
+                        argv,
+                        cwd: root.join(
+                            override_cfg
+                                .and_then(|app| app.cwd.as_ref())
+                                .expect("validated external cwd"),
+                        ),
+                    }
+                }
+                None => AppTarget::Binary {
+                    owner: owner.expect("validated workspace binary"),
+                    args: cli_args.take().unwrap_or_else(|| {
+                        override_cfg
+                            .and_then(|app| app.args.clone())
+                            .unwrap_or_else(|| cfg.args.clone())
+                    }),
+                },
+            };
             Ok(AppSettings {
                 bin,
-                owner,
-                args: app_args,
+                target,
                 env_file: env_file.map(|path| root.join(path)),
                 ports,
             })
@@ -485,97 +545,136 @@ pub fn is_rust_input(path: &Path) -> bool {
         )
 }
 
-fn resolve_bins(
-    graph: &WorkspaceGraph,
-    cli_bins: Vec<String>,
-    all: bool,
-    legacy: Option<&str>,
-    configured: &[String],
-) -> Result<Vec<String>> {
-    let bins = if !cli_bins.is_empty() {
-        cli_bins
-    } else if all {
-        graph
-            .bins()
-            .into_iter()
-            .map(|(_, bin)| bin.to_string())
-            .collect()
-    } else if !configured.is_empty() {
-        configured.to_vec()
-    } else if let Some(bin) = legacy {
-        vec![bin.to_string()]
-    } else {
-        match graph.bins().as_slice() {
-            [(_, bin)] => vec![bin.to_string()],
-            [] => bail!("the workspace has no binary to run"),
-            many => bail!(
-                "the workspace has several binaries ({}); pick with --bin, --all or [dev].bins",
-                many.iter()
-                    .map(|(_, bin)| *bin)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        }
-    };
-    if bins.is_empty() {
-        bail!("the workspace has no binary to run");
-    }
-    let mut seen = std::collections::BTreeSet::new();
-    for bin in &bins {
-        if !seen.insert(bin) {
-            bail!("binary {bin:?} is selected more than once");
-        }
-        if graph.bin_owner(bin).is_none() {
-            bail!("no workspace binary named {bin:?}");
-        }
-    }
-    Ok(bins)
+fn available_apps(
+    built: impl IntoIterator<Item = String>,
+    cfg: &DevConfig,
+) -> Vec<String> {
+    built
+        .into_iter()
+        .chain(
+            cfg.apps
+                .iter()
+                .filter(|(_, app)| app.command.is_some())
+                .map(|(name, _)| name.clone()),
+        )
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
-fn resolve_bin_names(
+fn resolve_app_names(
     available: Vec<String>,
-    cli_bins: Vec<String>,
+    cli_apps: Vec<String>,
     all: bool,
     legacy: Option<&str>,
     configured: &[String],
 ) -> Result<Vec<String>> {
-    let bins = if !cli_bins.is_empty() {
-        cli_bins
+    let apps = if !cli_apps.is_empty() {
+        cli_apps
     } else if all {
         available.clone()
     } else if !configured.is_empty() {
         configured.to_vec()
-    } else if let Some(bin) = legacy {
-        vec![bin.to_string()]
+    } else if let Some(app) = legacy {
+        vec![app.to_string()]
     } else {
         match available.as_slice() {
-            [bin] => vec![bin.clone()],
-            [] => bail!("the project has no binary to run"),
+            [app] => vec![app.clone()],
+            [] => bail!("the project has no application to run"),
             many => bail!(
-                "the project has several binaries ({}); pick with --bin, --all or [dev].bins",
+                "the project has several applications ({}); pick with --bin, --all or [dev].bins",
                 many.join(", ")
             ),
         }
     };
-    if bins.is_empty() {
-        bail!("the project has no binary to run");
+    if apps.is_empty() {
+        bail!("the project has no application to run");
     }
     let available: std::collections::BTreeSet<String> = available.into_iter().collect();
     let mut seen = std::collections::BTreeSet::new();
-    for bin in &bins {
-        if !seen.insert(bin) {
-            bail!("binary {bin:?} is selected more than once");
+    for app in &apps {
+        if !seen.insert(app) {
+            bail!("application {app:?} is selected more than once");
         }
-        if !available.contains(bin) {
-            bail!("no project binary named {bin:?}");
+        if !available.contains(app) {
+            bail!("no project application named {app:?}");
         }
     }
-    Ok(bins)
+    Ok(apps)
+}
+
+fn validate_app_configs(
+    cfg: &DevConfig,
+    root: &Path,
+    mut validate_built: impl FnMut(&str, &AppConfig) -> Result<()>,
+) -> Result<()> {
+    for (name, app) in &cfg.apps {
+        match &app.command {
+            Some(argv) => {
+                if argv.is_empty() || argv[0].is_empty() {
+                    bail!("[dev.apps.{name}].command must contain a non-empty program argv");
+                }
+                if app.reload != Some(ReloadMode::External) {
+                    bail!("[dev.apps.{name}].reload must be \"external\" when command is set");
+                }
+                if app.args.is_some() {
+                    bail!("[dev.apps.{name}] cannot set both command and args");
+                }
+                if app.package.is_some() {
+                    bail!("[dev.apps.{name}] cannot set both command and package");
+                }
+                let cwd = app
+                    .cwd
+                    .as_ref()
+                    .with_context(|| format!("[dev.apps.{name}].cwd is required when command is set"))?;
+                if cwd.is_absolute()
+                    || cwd
+                        .components()
+                        .any(|part| matches!(part, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+                {
+                    bail!("[dev.apps.{name}].cwd must be workspace-relative without parent traversal");
+                }
+                let resolved = root.join(cwd);
+                if !resolved.is_dir() {
+                    bail!(
+                        "[dev.apps.{name}].cwd is not a directory: {}",
+                        resolved.display()
+                    );
+                }
+                let canonical_root = root
+                    .canonicalize()
+                    .with_context(|| format!("resolve workspace root {}", root.display()))?;
+                let canonical_cwd = resolved
+                    .canonicalize()
+                    .with_context(|| format!("resolve [dev.apps.{name}].cwd {}", resolved.display()))?;
+                if !canonical_cwd.starts_with(&canonical_root) {
+                    bail!("[dev.apps.{name}].cwd resolves outside the workspace");
+                }
+            }
+            None => {
+                if app.cwd.is_some() {
+                    bail!("[dev.apps.{name}].cwd requires command");
+                }
+                if app.reload.is_some() {
+                    bail!("[dev.apps.{name}].reload requires command");
+                }
+                validate_built(name, app)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn app_args(app: &AppSettings) -> &[String] {
+        let AppTarget::Binary { args, .. } = &app.target else {
+            panic!("expected built application");
+        };
+        args
+    }
 
     #[test]
     fn rust_inputs_trigger_builds_others_restart() {
@@ -601,10 +700,10 @@ mod tests {
         };
         let s = Settings::resolve(args, &project).unwrap();
         assert_eq!(
-            (s.apps[0].bin.as_str(), s.apps[0].owner.as_str()),
-            ("hello-server", "hello-server")
+            (s.apps[0].bin.as_str(), s.apps[0].owner()),
+            ("hello-server", Some("hello-server"))
         );
-        assert_eq!(s.apps[0].args, ["--port", "18080"]);
+        assert_eq!(app_args(&s.apps[0]), ["--port", "18080"]);
         assert_eq!(s.apps[0].ports, [18080]);
         assert!(s.test);
         assert_eq!(s.watch_dirs.len(), 2);
@@ -645,8 +744,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["api", "worker"]
         );
-        assert_eq!(settings.apps[0].args, ["--api"]);
-        assert_eq!(settings.apps[1].args, ["--default"]);
+        assert_eq!(app_args(&settings.apps[0]), ["--api"]);
+        assert_eq!(app_args(&settings.apps[1]), ["--default"]);
         assert_eq!(settings.apps[0].ports, [18081]);
         let nested_env = settings.root.join("config/api.env");
         assert_eq!(
@@ -693,7 +792,153 @@ mod tests {
         )
         .unwrap();
         assert_eq!(one.apps.len(), 1);
-        assert_eq!(one.apps[0].args, ["--cli"]);
+        assert_eq!(app_args(&one.apps[0]), ["--cli"]);
+    }
+
+    #[test]
+    fn resolves_mixed_built_and_external_applications() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ns_multi_project");
+        let mut project = Project::load(&fixture).unwrap();
+        project.config.dev.bins = vec!["api".into(), "runner".into()];
+        project.config.dev.apps.insert(
+            "runner".into(),
+            AppConfig {
+                command: Some(vec!["tool".into(), "--watch".into()]),
+                cwd: Some(PathBuf::from(".")),
+                reload: Some(ReloadMode::External),
+                ..AppConfig::default()
+            },
+        );
+
+        let settings = Settings::resolve(
+            DevArgs {
+                bin: Vec::new(),
+                all: false,
+                no_tui: true,
+                test: false,
+                args: Vec::new(),
+            },
+            &project,
+        )
+        .unwrap();
+
+        assert_eq!(
+            settings
+                .apps
+                .iter()
+                .map(|app| app.bin.as_str())
+                .collect::<Vec<_>>(),
+            ["api", "runner"]
+        );
+        assert!(settings.apps[0].owner().is_some());
+        assert!(settings.apps[1].is_external());
+        let AppTarget::External { argv, cwd } = &settings.apps[1].target else {
+            panic!("runner must resolve as an external command");
+        };
+        assert_eq!(argv, &["tool", "--watch"]);
+        assert_eq!(cwd, &settings.root);
+
+    }
+    #[test]
+    fn resolves_mixed_go_binary_and_external_application() {
+        if std::process::Command::new("go")
+            .arg("version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ns_go_work");
+        let mut go = super::super::go_dev::GoDev::load(&fixture).unwrap();
+        go.config.dev.bins = vec!["api".into(), "runner".into()];
+        go.config.dev.apps.insert(
+            "runner".into(),
+            AppConfig {
+                command: Some(vec!["tool".into(), "--watch".into()]),
+                cwd: Some(PathBuf::from(".")),
+                reload: Some(ReloadMode::External),
+                ..AppConfig::default()
+            },
+        );
+
+        let settings = Settings::resolve_go(
+            DevArgs {
+                bin: Vec::new(),
+                all: false,
+                no_tui: true,
+                test: false,
+                args: Vec::new(),
+            },
+            &go,
+        )
+        .unwrap();
+
+        assert_eq!(
+            settings
+                .apps
+                .iter()
+                .map(|app| app.bin.as_str())
+                .collect::<Vec<_>>(),
+            ["api", "runner"]
+        );
+        assert_eq!(settings.apps[0].owner(), Some("example.test/svc/cmd/api"));
+        assert!(settings.apps[1].is_external());
+    }
+
+    #[test]
+    fn validates_external_application_contract() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ns_multi_project");
+        let args = || DevArgs {
+            bin: vec!["runner".into()],
+            all: false,
+            no_tui: true,
+            test: false,
+            args: Vec::new(),
+        };
+        let external = || AppConfig {
+            command: Some(vec!["tool".into()]),
+            cwd: Some(PathBuf::from(".")),
+            reload: Some(ReloadMode::External),
+            ..AppConfig::default()
+        };
+
+        let mut project = Project::load(&fixture).unwrap();
+        project.config.dev.apps.insert("runner".into(), external());
+        project.config.dev.apps.get_mut("runner").unwrap().reload = None;
+        let err = Settings::resolve(args(), &project)
+            .err()
+            .expect("missing reload must fail")
+            .to_string();
+        assert!(err.contains("reload must be \"external\""), "{err}");
+
+        let mut project = Project::load(&fixture).unwrap();
+        project.config.dev.apps.insert("runner".into(), external());
+        project.config.dev.apps.get_mut("runner").unwrap().cwd =
+            Some(PathBuf::from("../outside"));
+        let err = Settings::resolve(args(), &project)
+            .err()
+            .expect("parent traversal must fail")
+            .to_string();
+        assert!(err.contains("workspace-relative"), "{err}");
+
+        let mut project = Project::load(&fixture).unwrap();
+        project.config.dev.apps.insert("runner".into(), external());
+        project.config.dev.apps.get_mut("runner").unwrap().command = Some(Vec::new());
+        let err = Settings::resolve(args(), &project)
+            .err()
+            .expect("empty argv must fail")
+            .to_string();
+        assert!(err.contains("non-empty program argv"), "{err}");
+
+        let mut project = Project::load(&fixture).unwrap();
+        project.config.dev.apps.insert("runner".into(), external());
+        project.config.dev.apps.get_mut("runner").unwrap().args =
+            Some(vec!["--duplicate".into()]);
+        let err = Settings::resolve(args(), &project)
+            .err()
+            .expect("command and args must conflict")
+            .to_string();
+        assert!(err.contains("both command and args"), "{err}");
     }
     #[test]
     fn all_selects_every_workspace_bin_even_when_configured_bins_are_narrower() {
