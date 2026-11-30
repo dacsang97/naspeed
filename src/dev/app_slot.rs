@@ -120,7 +120,7 @@ impl AppSlot {
         };
         child.stop(STOP_GRACE);
         self.child = None;
-        self.join_readers();
+        self.drain_readers();
         Ok(Some(status))
     }
 
@@ -131,13 +131,18 @@ impl AppSlot {
             self.bus
                 .status(self.settings.bin.clone(), AppState::Stopped);
         }
-        self.join_readers();
+        self.drain_readers();
     }
 
-    fn join_readers(&mut self) {
-        for reader in self.readers.drain(..) {
-            let _ = reader.join();
-        }
+    /// Drops readers that already finished without blocking on the rest. A
+    /// descendant that left the child's process group inherits the pipes and
+    /// holds them open after the child dies; joining such a reader would
+    /// deadlock the dev loop (no crash detection, no restart, no shutdown).
+    /// Blocked readers are retried on the next drain and end on their own
+    /// when the pipe finally closes. Dropping a finished handle just detaches
+    /// an already-terminated thread.
+    fn drain_readers(&mut self) {
+        self.readers.retain(|reader| !reader.is_finished());
     }
 }
 
@@ -204,5 +209,51 @@ mod tests {
         assert_eq!(lines[0].len(), 65_536 + "…[truncated]".len());
         assert!(lines[0].ends_with("…[truncated]"));
         assert_eq!(lines[1], "unterminated");
+    }
+
+    #[test]
+    fn detached_stdout_writer_outliving_child_does_not_block() {
+        let root = tempfile::tempdir().unwrap();
+        let settings = AppSettings {
+            bin: "fixture".into(),
+            owner: "fixture".into(),
+            args: vec![
+                // Monitor mode puts the background job in its own process
+                // group, so it survives the group kill, keeps the stdout pipe
+                // open, and outlives this shell (exit 7).
+                "-mc".into(),
+                "sh -c 'sleep 30' ns-fixture-orphan & exit 7".into(),
+            ],
+            env_file: None,
+            ports: Vec::new(),
+        };
+        let (bus, _rx) = LogBus::channel();
+        let mut slot = AppSlot::new(settings, bus, false);
+        slot.start(root.path(), PathBuf::from("/bin/bash"), Vec::new())
+            .unwrap();
+
+        // With blocking reader joins this pair would take the full 30s.
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = slot.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "try_wait blocked on the detached pipe writer"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(status.code(), Some(7));
+        slot.stop(STOP_GRACE);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "stop blocked on the detached pipe writer"
+        );
+
+        let _ = std::process::Command::new("pkill")
+            .args(["-f", "ns-fixture-orphan"])
+            .status();
     }
 }
