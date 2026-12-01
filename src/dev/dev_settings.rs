@@ -9,8 +9,8 @@ use anyhow::{Context, Result, bail};
 
 use super::DevArgs;
 use super::toolchain::DevToolchain;
-use crate::project::ns_config::{AppConfig, DevConfig, LogDir, ReloadMode};
 use crate::project::Project;
+use crate::project::ns_config::{AppConfig, DevConfig, LogDir, ReloadMode};
 
 pub struct Settings {
     pub root: PathBuf,
@@ -54,7 +54,6 @@ impl AppSettings {
         }
     }
 
-
     pub fn is_external(&self) -> bool {
         matches!(self.target, AppTarget::External { .. })
     }
@@ -91,10 +90,7 @@ impl Settings {
             bail!("--all cannot be used with --bin");
         }
         let available = available_apps(
-            graph
-                .bins()
-                .into_iter()
-                .map(|(_, bin)| bin.to_string()),
+            graph.bins().into_iter().map(|(_, bin)| bin.to_string()),
             cfg,
         );
         let bins = resolve_app_names(available, cli_bins, all, cfg.bin.as_deref(), &cfg.bins)?;
@@ -183,14 +179,8 @@ impl Settings {
         if all && !cli_bins.is_empty() {
             bail!("--all cannot be used with --bin");
         }
-        let available = available_apps(go.graph.bin_names().into_iter(), cfg);
-        let bins = resolve_app_names(
-            available,
-            cli_bins,
-            all,
-            cfg.bin.as_deref(),
-            &cfg.bins,
-        )?;
+        let available = available_apps(go.graph.bin_names(), cfg);
+        let bins = resolve_app_names(available, cli_bins, all, cfg.bin.as_deref(), &cfg.bins)?;
         if !cli_args.is_empty() && bins.len() != 1 {
             bail!("arguments after -- require exactly one selected application");
         }
@@ -202,21 +192,14 @@ impl Settings {
         })?;
         let root = go.graph.root().to_path_buf();
         let mut watch_files = go.graph.watch_files();
-        let apps = resolve_apps(
-            bins,
-            cfg,
-            &root,
-            &mut watch_files,
-            cli_args,
-            |bin, app| {
-                if app.is_some_and(|app| app.command.is_some()) {
-                    return Ok(None);
-                }
-                go.graph
-                    .bin_owner(bin, app.and_then(|app| app.package.as_deref()))
-                    .map(Some)
-            },
-        )?;
+        let apps = resolve_apps(bins, cfg, &root, &mut watch_files, cli_args, |bin, app| {
+            if app.is_some_and(|app| app.command.is_some()) {
+                return Ok(None);
+            }
+            go.graph
+                .bin_owner(bin, app.and_then(|app| app.package.as_deref()))
+                .map(Some)
+        })?;
         let go_auto_watch = cfg.watch.is_empty();
         let watch_dirs = if go_auto_watch {
             go.graph.watch_dirs()
@@ -302,7 +285,9 @@ fn resolve_apps(
             let target = match override_cfg.and_then(|app| app.command.clone()) {
                 Some(argv) => {
                     if cli_args.is_some() {
-                        bail!("arguments after -- cannot be used with external application {bin:?}");
+                        bail!(
+                            "arguments after -- cannot be used with external application {bin:?}"
+                        );
                     }
                     AppTarget::External {
                         argv,
@@ -545,10 +530,7 @@ pub fn is_rust_input(path: &Path) -> bool {
         )
 }
 
-fn available_apps(
-    built: impl IntoIterator<Item = String>,
-    cfg: &DevConfig,
-) -> Vec<String> {
+fn available_apps(built: impl IntoIterator<Item = String>, cfg: &DevConfig) -> Vec<String> {
     built
         .into_iter()
         .chain(
@@ -623,16 +605,20 @@ fn validate_app_configs(
                 if app.package.is_some() {
                     bail!("[dev.apps.{name}] cannot set both command and package");
                 }
-                let cwd = app
-                    .cwd
-                    .as_ref()
-                    .with_context(|| format!("[dev.apps.{name}].cwd is required when command is set"))?;
+                let cwd = app.cwd.as_ref().with_context(|| {
+                    format!("[dev.apps.{name}].cwd is required when command is set")
+                })?;
                 if cwd.is_absolute()
-                    || cwd
-                        .components()
-                        .any(|part| matches!(part, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+                    || cwd.components().any(|part| {
+                        matches!(
+                            part,
+                            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                        )
+                    })
                 {
-                    bail!("[dev.apps.{name}].cwd must be workspace-relative without parent traversal");
+                    bail!(
+                        "[dev.apps.{name}].cwd must be workspace-relative without parent traversal"
+                    );
                 }
                 let resolved = root.join(cwd);
                 if !resolved.is_dir() {
@@ -644,9 +630,9 @@ fn validate_app_configs(
                 let canonical_root = root
                     .canonicalize()
                     .with_context(|| format!("resolve workspace root {}", root.display()))?;
-                let canonical_cwd = resolved
-                    .canonicalize()
-                    .with_context(|| format!("resolve [dev.apps.{name}].cwd {}", resolved.display()))?;
+                let canonical_cwd = resolved.canonicalize().with_context(|| {
+                    format!("resolve [dev.apps.{name}].cwd {}", resolved.display())
+                })?;
                 if !canonical_cwd.starts_with(&canonical_root) {
                     bail!("[dev.apps.{name}].cwd resolves outside the workspace");
                 }
@@ -837,7 +823,6 @@ mod tests {
         };
         assert_eq!(argv, &["tool", "--watch"]);
         assert_eq!(cwd, &settings.root);
-
     }
     #[test]
     fn resolves_mixed_go_binary_and_external_application() {
@@ -913,8 +898,7 @@ mod tests {
 
         let mut project = Project::load(&fixture).unwrap();
         project.config.dev.apps.insert("runner".into(), external());
-        project.config.dev.apps.get_mut("runner").unwrap().cwd =
-            Some(PathBuf::from("../outside"));
+        project.config.dev.apps.get_mut("runner").unwrap().cwd = Some(PathBuf::from("../outside"));
         let err = Settings::resolve(args(), &project)
             .err()
             .expect("parent traversal must fail")
@@ -932,8 +916,7 @@ mod tests {
 
         let mut project = Project::load(&fixture).unwrap();
         project.config.dev.apps.insert("runner".into(), external());
-        project.config.dev.apps.get_mut("runner").unwrap().args =
-            Some(vec!["--duplicate".into()]);
+        project.config.dev.apps.get_mut("runner").unwrap().args = Some(vec!["--duplicate".into()]);
         let err = Settings::resolve(args(), &project)
             .err()
             .expect("command and args must conflict")

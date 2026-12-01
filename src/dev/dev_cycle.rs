@@ -144,8 +144,7 @@ impl DevLoop {
                 // Never-built apps start here; crashed apps (`pid() == None`)
                 // come back on the next successful build too.
                 .filter(|(_, slot)| {
-                    !slot.settings.is_external()
-                        && (slot.binary.is_none() || slot.pid().is_none())
+                    !slot.settings.is_external() && (slot.binary.is_none() || slot.pid().is_none())
                 })
                 .map(|(bin, _)| bin.clone()),
         );
@@ -247,8 +246,7 @@ impl DevLoop {
                 // Never-built apps start here; crashed apps come back on the
                 // next successful build too.
                 .filter(|(_, slot)| {
-                    !slot.settings.is_external()
-                        && (slot.binary.is_none() || slot.pid().is_none())
+                    !slot.settings.is_external() && (slot.binary.is_none() || slot.pid().is_none())
                 })
                 .map(|(bin, _)| bin.clone()),
         );

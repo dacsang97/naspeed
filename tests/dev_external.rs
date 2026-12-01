@@ -4,7 +4,7 @@
 mod common;
 
 use std::io::{BufRead, BufReader, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -50,7 +50,11 @@ impl Session {
     fn wait_log(&self, needle: &str) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !self.text().contains(needle) {
-            assert!(Instant::now() < deadline, "missing {needle:?}:\n{}", self.text());
+            assert!(
+                Instant::now() < deadline,
+                "missing {needle:?}:\n{}",
+                self.text()
+            );
             std::thread::sleep(Duration::from_millis(25));
         }
     }
@@ -59,7 +63,11 @@ impl Session {
         unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
         let deadline = Instant::now() + Duration::from_secs(10);
         while self.child.try_wait().unwrap().is_none() {
-            assert!(Instant::now() < deadline, "ns dev did not stop:\n{}", self.text());
+            assert!(
+                Instant::now() < deadline,
+                "ns dev did not stop:\n{}",
+                self.text()
+            );
             std::thread::sleep(Duration::from_millis(25));
         }
     }
@@ -82,7 +90,11 @@ fn read_pid(path: &Path) -> i32 {
         {
             return pid;
         }
-        assert!(Instant::now() < deadline, "missing pid file {}", path.display());
+        assert!(
+            Instant::now() < deadline,
+            "missing pid file {}",
+            path.display()
+        );
         std::thread::sleep(Duration::from_millis(25));
     }
 }
@@ -93,8 +105,8 @@ fn pid_alive(pid: i32) -> bool {
 
 #[test]
 fn external_command_owns_reload_and_ns_owns_process_tree() {
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("dev-external-{}", std::process::id()));
+    let root =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("dev-external-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     copy_dir(
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ns_project"),
@@ -133,7 +145,12 @@ reload = "external"
     std::fs::write(&source, format!("{original}\n// watcher regression\n")).unwrap();
     std::thread::sleep(Duration::from_millis(750));
     assert!(pid_alive(parent));
-    assert_eq!(session.text().matches("started runner").count(), 1, "{}", session.text());
+    assert_eq!(
+        session.text().matches("started runner").count(),
+        1,
+        "{}",
+        session.text()
+    );
     assert!(!session.text().contains("checking "), "{}", session.text());
     assert!(!session.text().contains("building "), "{}", session.text());
 
@@ -142,8 +159,14 @@ reload = "external"
     while (pid_alive(parent) || pid_alive(child)) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(25));
     }
-    assert!(!pid_alive(parent), "external command leader survived shutdown");
-    assert!(!pid_alive(child), "external command descendant survived shutdown");
+    assert!(
+        !pid_alive(parent),
+        "external command leader survived shutdown"
+    );
+    assert!(
+        !pid_alive(child),
+        "external command descendant survived shutdown"
+    );
 
-    let _ = std::fs::remove_dir_all(PathBuf::from(root));
+    let _ = std::fs::remove_dir_all(root);
 }

@@ -29,9 +29,7 @@ pub fn affected_bins(
         }
     };
     for change in other_changes {
-        let configured_env = apps
-            .iter()
-            .any(|app| app.env_file.as_ref() == Some(change));
+        let configured_env = apps.iter().any(|app| app.env_file.as_ref() == Some(change));
         let matching: Vec<&AppSettings> = built()
             .filter(|app| app.env_file.as_ref() == Some(change))
             .collect();

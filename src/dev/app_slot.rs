@@ -203,12 +203,8 @@ mod tests {
         };
         let (bus, rx) = LogBus::channel();
         let mut slot = AppSlot::new(settings, bus, false);
-        slot.start(
-            root.path(),
-            Some(PathBuf::from("/bin/sh")),
-            Vec::new(),
-        )
-        .unwrap();
+        slot.start(root.path(), Some(PathBuf::from("/bin/sh")), Vec::new())
+            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if slot.try_wait().unwrap().is_some() {
@@ -251,12 +247,8 @@ mod tests {
         };
         let (bus, _rx) = LogBus::channel();
         let mut slot = AppSlot::new(settings, bus, false);
-        slot.start(
-            root.path(),
-            Some(PathBuf::from("/bin/bash")),
-            Vec::new(),
-        )
-        .unwrap();
+        slot.start(root.path(), Some(PathBuf::from("/bin/bash")), Vec::new())
+            .unwrap();
 
         // With blocking reader joins this pair would take the full 30s.
         let started = Instant::now();
