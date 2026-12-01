@@ -29,9 +29,10 @@ binary can embed its version with `option_env!("NS_VERSION")`.
 ## `ns dev`
 
 `--bin` is repeatable and overrides configured selections. `--all` selects
-every project binary and cannot be combined with `--bin`. If neither is
-provided, `[dev].bins` is used; legacy `[dev].bin` remains supported. Arguments
-after `--` replace configured arguments and require exactly one selected bin.
+every project binary and configured external app and cannot be combined with
+`--bin`. If neither is provided, `[dev].bins` is used; legacy `[dev].bin`
+remains supported. Arguments after `--` replace configured arguments and
+require exactly one selected build-graph binary.
 
 ```toml
 [dev]
@@ -60,6 +61,29 @@ that exits nonzero restarts itself after a short backoff (1s up to 30s), so a
 crash from inputs the watcher cannot see - a sub-watch generated file, a
 script, an editor fix the watcher missed - recovers without restarting
 `ns dev`; a clean exit waits for the next change.
+
+### External commands
+
+Use an external app for a command that owns its own reload:
+
+```toml
+[dev]
+bins = ["api", "web"]
+
+[dev.apps.web]
+command = ["npm", "run", "dev"]
+cwd = "web"
+reload = "external"
+```
+
+All three fields are required. `command` is an argument array, not a shell
+string. `cwd` must be an existing directory inside the workspace. Use `.` for
+the workspace root. Put arguments in `command`, not `args`; `package` is not
+supported for external apps. `env_file` and `ports` still apply.
+
+`ns dev` captures output, retries crashes, and stops the command's process
+tree on shutdown. Manual restart still works. File changes, including changes
+to the app's environment file, do not build or restart it.
 
 ### Go projects
 

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
-use super::dev_settings::AppSettings;
+use super::dev_settings::{AppSettings, AppTarget};
 use super::line_reader;
 use super::log_bus::{AppState, LogBus, LogSource, Stream};
 use super::process_supervisor::{GroupChild, STOP_GRACE};
@@ -71,13 +71,25 @@ impl AppSlot {
     pub fn start(
         &mut self,
         root: &Path,
-        binary: PathBuf,
+        binary: Option<PathBuf>,
         env: Vec<(String, String)>,
     ) -> Result<u32> {
-        let mut command = Command::new(&binary);
+        let mut command = match &self.settings.target {
+            AppTarget::Binary { args, .. } => {
+                let binary = binary
+                    .as_ref()
+                    .context("built application has no successful build")?;
+                let mut command = Command::new(binary);
+                command.args(args).current_dir(root);
+                command
+            }
+            AppTarget::External { argv, cwd } => {
+                let mut command = Command::new(&argv[0]);
+                command.args(&argv[1..]).current_dir(cwd);
+                command
+            }
+        };
         command
-            .args(&self.settings.args)
-            .current_dir(root)
             .envs(env.iter().map(|(key, value)| (key, value)))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -102,7 +114,9 @@ impl AppSlot {
             source,
             Stream::Stderr,
         ));
-        self.binary = Some(binary);
+        if let Some(binary) = binary {
+            self.binary = Some(binary);
+        }
         self.child = Some(child);
         self.bus
             .status(self.settings.bin.clone(), AppState::Running { pid });
@@ -177,17 +191,19 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let settings = AppSettings {
             bin: "fixture".into(),
-            owner: "fixture".into(),
-            args: vec![
-                "-c".into(),
-                "printf '%70000d\\n' 0; printf 'unterminated'".into(),
-            ],
+            target: AppTarget::Binary {
+                owner: "fixture".into(),
+                args: vec![
+                    "-c".into(),
+                    "printf '%70000d\\n' 0; printf 'unterminated'".into(),
+                ],
+            },
             env_file: None,
             ports: Vec::new(),
         };
         let (bus, rx) = LogBus::channel();
         let mut slot = AppSlot::new(settings, bus, false);
-        slot.start(root.path(), PathBuf::from("/bin/sh"), Vec::new())
+        slot.start(root.path(), Some(PathBuf::from("/bin/sh")), Vec::new())
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -216,20 +232,22 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let settings = AppSettings {
             bin: "fixture".into(),
-            owner: "fixture".into(),
-            args: vec![
-                // Monitor mode puts the background job in its own process
-                // group, so it survives the group kill, keeps the stdout pipe
-                // open, and outlives this shell (exit 7).
-                "-mc".into(),
-                "sh -c 'sleep 30' ns-fixture-orphan & exit 7".into(),
-            ],
+            target: AppTarget::Binary {
+                owner: "fixture".into(),
+                args: vec![
+                    // Monitor mode puts the background job in its own process
+                    // group, so it survives the group kill, keeps the stdout pipe
+                    // open, and outlives this shell (exit 7).
+                    "-mc".into(),
+                    "sh -c 'sleep 30' ns-fixture-orphan & exit 7".into(),
+                ],
+            },
             env_file: None,
             ports: Vec::new(),
         };
         let (bus, _rx) = LogBus::channel();
         let mut slot = AppSlot::new(settings, bus, false);
-        slot.start(root.path(), PathBuf::from("/bin/bash"), Vec::new())
+        slot.start(root.path(), Some(PathBuf::from("/bin/bash")), Vec::new())
             .unwrap();
 
         // With blocking reader joins this pair would take the full 30s.
