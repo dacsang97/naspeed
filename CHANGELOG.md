@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0](https://github.com/dacsang97/naspeed/compare/v0.13.6...v0.14.0) - 2026-12-01
+
+### Added
+
+- *(dev)* supervise external commands ([#65](https://github.com/dacsang97/naspeed/pull/65))
+
 ## [0.13.6](https://github.com/dacsang97/naspeed/compare/v0.13.5...v0.13.6) - 2026-11-30
 
 ### Fixed
