@@ -45,15 +45,16 @@ pub fn spawn(target_dir: PathBuf, bus: LogBus) -> Option<JoinHandle<()>> {
 
 fn sweep_once(target_dir: &Path, max_age: Option<Duration>, bus: &LogBus) {
     let mut total = target_sweep::SweepStats::default();
-    let mut profiles = Vec::new();
+    // Keep cargo build locks alive across BOTH sweep and dedup so `dedup`
+    // never races an active `ns dev` / `cargo` build.
+    let mut locked = Vec::new();
     for profile in target_layout::profile_dirs(target_dir) {
         if shutdown_requested() {
             return;
         }
-        let Some(_locks) = cargo_build_lock::lock_profile_dir(&profile) else {
+        let Some(guards) = cargo_build_lock::lock_profile_dir(&profile) else {
             continue;
         };
-        profiles.push(profile.clone());
         match target_sweep::sweep_profile(&profile, false, max_age) {
             Ok(stats) => total.add(&stats),
             Err(err) => {
@@ -63,6 +64,7 @@ fn sweep_once(target_dir: &Path, max_age: Option<Duration>, bus: &LogBus) {
                 );
             }
         }
+        locked.push((profile, guards));
     }
     if total.bytes_freed > 0 {
         status_line::info(
@@ -75,10 +77,14 @@ fn sweep_once(target_dir: &Path, max_age: Option<Duration>, bus: &LogBus) {
             ),
         );
     }
+    if shutdown_requested() || locked.is_empty() {
+        return;
+    }
     // Byte-identical files in a profile dir (incremental sessions and rustc
     // scratch outputs mostly duplicate each other) become clones of one
     // copy. Skipped silently on volumes without clone support.
-    if !profiles.is_empty() && cow_copy::supports_clone(&profiles[0]) {
+    let profiles: Vec<PathBuf> = locked.iter().map(|(p, _)| p.clone()).collect();
+    if cow_copy::supports_clone(&profiles[0]) {
         match target_dedup::dedup(&profiles, false) {
             Ok(stats) if stats.bytes_freed > 0 => status_line::info(
                 bus,
@@ -92,4 +98,5 @@ fn sweep_once(target_dir: &Path, max_age: Option<Duration>, bus: &LogBus) {
             Err(err) => status_line::warn(bus, format!("target dedup skipped: {err:#}")),
         }
     }
+    drop(locked);
 }

@@ -56,8 +56,9 @@ struct Job<'a> {
     store: Store,
     placeholders: Placeholders,
     tier1: String,
-    /// The fields `tier1` hashed, as `naspeed explain` shows them.
-    tier1_fields: Vec<KeyField>,
+    /// Lazily computed fields `tier1` hashed, populated only on a miss.
+    tier1_fields: std::cell::OnceCell<Vec<KeyField>>,
+    toolchain: toolchain_fingerprint::Toolchain,
     /// `key_inputs::unit_id` of this crate output, checkout-independent.
     unit: String,
     /// `NASPEED_CHECK` and the expanded rustc args it recompiles with.
@@ -67,19 +68,19 @@ struct Job<'a> {
     warm_args: Option<Vec<OsString>>,
     rust_action_cache: bool,
     crate_name: &'a str,
-    /// The toolchain's sysroot: link inputs under it are keyed by the
-    /// toolchain identity.
-    sysroot: std::path::PathBuf,
 }
 
 pub fn run(settings: &Settings, program: &Path, args: &[OsString]) -> Option<i32> {
+    if !cacheability::is_rustc_program(program) {
+        return None;
+    }
     let cwd = std::env::current_dir().ok()?;
     let env = current_env();
     let cargo_home = env
         .get("CARGO_HOME")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(cargo_home);
-    let expanded = rustc_args::expand_response_files(args, &cwd).ok()?;
+    let mut expanded = rustc_args::expand_response_files(args, &cwd).ok()?;
     let inv = rustc_args::parse(&expanded);
     let cacheable = match cacheability::check(
         program,
@@ -105,12 +106,11 @@ pub fn run(settings: &Settings, program: &Path, args: &[OsString]) -> Option<i32
     // A remap the user (or `ns release`, for CARGO_HOME) already set is kept;
     // ours is skipped only when one covers the crate's own sources.
     let (run_args, inv) = if local && !remaps_path(&inv, &cacheable.source_root) {
+        let extra = workspace_remap_args(&cacheable.source_root, &cacheable.profile_dir);
         remapped = args.to_vec();
-        remapped.extend(workspace_remap_args(
-            &cacheable.source_root,
-            &cacheable.profile_dir,
-        ));
-        let inv = rustc_args::parse(&rustc_args::expand_response_files(&remapped, &cwd).ok()?);
+        remapped.extend(extra.iter().cloned());
+        expanded.extend(extra);
+        let inv = rustc_args::parse(&expanded);
         (remapped.as_slice(), inv)
     } else {
         (args, inv)
@@ -140,7 +140,7 @@ pub fn run(settings: &Settings, program: &Path, args: &[OsString]) -> Option<i32
         placeholders = placeholders.with_workspace(&cacheable.source_root);
     }
     let memo = store.memo_dir();
-    let (tier1, tier1_fields) = cache_key::tier1_traced(
+    let tier1 = cache_key::tier1(
         &KeyContext {
             inv: &inv,
             cacheable: &cacheable,
@@ -164,15 +164,14 @@ pub fn run(settings: &Settings, program: &Path, args: &[OsString]) -> Option<i32
     // works, a detached sweep+dedup reclaims them under the build lock;
     // throttled to once per INTERVAL per profile dir by the stamp.
     crate::commands::sweep_target::maybe_spawn(&cacheable.profile_dir);
-    let warm_args = (local && inv.incremental && settings.warm_incremental)
-        .then(|| rustc_args::expand_response_files(run_args, &cwd).ok())
-        .flatten();
-    let check = CheckMode::from_env().and_then(|mode| {
-        Some((
-            mode,
-            rustc_args::expand_response_files(run_args, &cwd).ok()?,
-        ))
+    let warm_args = (local && inv.incremental && settings.warm_incremental).then(|| {
+        if cacheable.kind == UnitKind::Executable {
+            super::incremental_warm::strip_executable_link(&expanded)
+        } else {
+            expanded.clone()
+        }
     });
+    let check = CheckMode::from_env().map(|mode| (mode, expanded));
     let unit = key_inputs::unit_id(&[
         "rustc",
         &placeholders.encode(&cacheable.out_dir.to_string_lossy()),
@@ -193,28 +192,33 @@ pub fn run(settings: &Settings, program: &Path, args: &[OsString]) -> Option<i32
         store,
         placeholders,
         tier1,
-        tier1_fields,
+        tier1_fields: std::cell::OnceCell::new(),
+        toolchain,
         unit,
         check,
         warm_args,
         rust_action_cache,
         crate_name: inv.crate_name.as_deref().unwrap_or_default(),
-        sysroot: toolchain.sysroot.clone(),
     };
 
     if let Some(code) = job.try_hit() {
         return Some(code);
     }
     // Waiting here holds no rustc slot: if another build is compiling the
-    // same key we will most likely hit once it finishes.
-    let _key_lock = job.store.key_lock(&job.tier1).ok()?;
-    if let Some(code) = job.try_hit() {
+    // same key we will most likely hit once it finishes. When the lock is
+    // uncontended, skip the redundant second tier-2 hash pass.
+    let (_key_lock, waited_on_lock) = match job.store.try_key_lock(&job.tier1) {
+        Ok(Some(lock)) => (lock, false),
+        Ok(None) => (job.store.key_lock(&job.tier1).ok()?, true),
+        Err(_) => return None,
+    };
+    if waited_on_lock && let Some(code) = job.try_hit() {
         return Some(code);
     }
     if let Some(code) = job.try_peer() {
         return Some(code);
     }
-    job.log_why_miss();
+    job.log_why_miss(&inv);
     Some(job.compile_and_store(&inv))
 }
 
@@ -354,15 +358,42 @@ impl Job<'_> {
         }
     }
 
+    fn get_tier1_fields(&self, inv: &RustcInvocation) -> &[KeyField] {
+        self.tier1_fields
+            .get_or_init(|| {
+                let memo = self.store.memo_dir();
+                cache_key::tier1_traced(
+                    &KeyContext {
+                        inv,
+                        cacheable: &self.cacheable,
+                        cwd: &self.cwd,
+                        env: &self.env,
+                        toolchain: &self.toolchain,
+                        placeholders: &self.placeholders,
+                    },
+                    &FsContents {
+                        memo_dir: Some(&memo),
+                        placeholders: Some(&self.placeholders),
+                    },
+                )
+                .map(|(_, fields)| fields)
+                .unwrap_or_default()
+            })
+            .as_slice()
+    }
+
     /// At info level, name the key inputs that changed since this unit was
     /// last stored (nothing is computed when info logging is off).
-    fn log_why_miss(&self) {
+    fn log_why_miss(&self, inv: &RustcInvocation) {
+        if !tracing::enabled!(tracing::Level::INFO) {
+            return;
+        }
         key_inputs::log_miss(
             &self.store,
             &self.unit,
             self.crate_name,
             &self.tier1,
-            &self.tier1_fields,
+            self.get_tier1_fields(inv),
             || {
                 let deps = self
                     .store
@@ -430,7 +461,9 @@ impl Job<'_> {
                     // able to overwrite these files on a later rebuild.
                     crate::platform::set_mode(&tmp, o.mode | 0o200)?;
                     filetime::set_file_mtime(&tmp, FileTime::now())?;
-                    let _ = extern_identity::stamp(&tmp, &o.object);
+                    if is_extern_stampable(&o.name) {
+                        let _ = extern_identity::stamp(&tmp, &o.object);
+                    }
                     let _ = extern_identity::mark_placed(&tmp);
                 }
             }
@@ -465,8 +498,16 @@ impl Job<'_> {
         use std::os::unix::fs::MetadataExt;
 
         let stem = &self.cacheable.output_stem;
-        for ext in ["rlib", "rmeta"] {
-            let path = self.cacheable.out_dir.join(format!("lib{stem}.{ext}"));
+        let candidates = [
+            format!("lib{stem}.rlib"),
+            format!("lib{stem}.rmeta"),
+            format!("lib{stem}.dylib"),
+            format!("lib{stem}.so"),
+            format!("{stem}.dll"),
+            crate::platform::exe_name(stem),
+        ];
+        for name in candidates {
+            let path = self.cacheable.out_dir.join(name);
             if std::fs::symlink_metadata(&path)
                 .is_ok_and(|m| m.is_file() && (m.nlink() > 1 || m.permissions().readonly()))
             {
@@ -481,8 +522,7 @@ impl Job<'_> {
 
     fn compile_and_store(&self, inv: &RustcInvocation) -> i32 {
         #[cfg(unix)]
-        if self.rust_action_cache
-            && self.settings.cow_mode == CowMode::Hardlink
+        if self.settings.cow_mode == CowMode::Hardlink
             && let Err(e) = self.detach_library_aliases()
         {
             eprintln!("naspeed: {e:#}");
@@ -579,22 +619,27 @@ impl Job<'_> {
         let mut dep_info = None;
         let mut env_deps = Vec::new();
         let mut stamped = Vec::new();
+        let emit_link = inv.emit_kinds().any(|k| k == "link");
+        let emit_meta = inv.emit_kinds().any(|k| k == "metadata");
         let mut names: Vec<_> = std::fs::read_dir(out_dir)?
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             // A build script's binary is exactly `<stem>` (`<stem>.exe` on
             // Windows, which the `<stem>.` prefix already covers).
-            .filter(|n| n.starts_with(&plain) || n.starts_with(&lib) || n == stem)
+            .filter(|n| {
+                !n.ends_with(".naspeed-real")
+                    && !n.starts_with(".naspeed-")
+                    && (n.starts_with(&plain) || n.starts_with(&lib) || n == stem)
+            })
             .collect();
         names.sort();
         for name in names {
             let path = out_dir.join(&name);
             let meta = std::fs::symlink_metadata(&path)?;
-            if self.cacheable.kind == UnitKind::Executable
-                && meta.is_dir()
-                && name == format!("{stem}.dSYM")
-            {
-                executable::collect_bundle(out_dir, &name, since, &mut pending)?;
+            if meta.is_dir() && name.ends_with(".dSYM") {
+                if emit_link {
+                    executable::collect_bundle(out_dir, &name, since, &mut pending)?;
+                }
                 continue;
             }
             if !meta.file_type().is_file() {
@@ -616,6 +661,21 @@ impl Job<'_> {
                     text: self.placeholders.encode(&raw),
                 });
             } else {
+                // Guard against ingesting stale sibling artifacts left by an
+                // earlier emit kind within the 1s mtime window (e.g. an `.rlib`
+                // from `cargo build` when this call is `cargo check`).
+                if name.ends_with(".rmeta") && !emit_meta {
+                    continue;
+                }
+                if (name.ends_with(".rlib")
+                    || name.ends_with(".dylib")
+                    || name.ends_with(".so")
+                    || name.ends_with(".dll")
+                    || name == crate::platform::exe_name(stem))
+                    && !emit_link
+                {
+                    continue;
+                }
                 pending.push((name, path, crate::platform::mode_of(&meta)));
             }
         }
@@ -652,20 +712,26 @@ impl Job<'_> {
         // is still stored; whole-second mtimes keep the 1 s slack.
         // Files under the profile dir (a build script's OUT_DIR) are always
         // fresh and nobody edits them by hand; their content is in the key.
-        for dep in &env_deps {
-            if let Some(path) = dep.strip_prefix(cache_key::FILE_DEP) {
-                if path.starts_with(crate::store::path_placeholders::PROFILE_TOKEN) {
-                    continue;
-                }
-                let path = self.cwd.join(self.placeholders.decode(path));
-                if std::fs::metadata(&path)
-                    .and_then(|m| m.modified())
-                    .is_ok_and(|t| edited_during(t, started))
-                {
-                    bail!("{} changed during the compile", path.display());
+        // Check that no local source was modified or deleted during the compile.
+        let check_sources_fresh = |deps: &[String]| -> Result<()> {
+            for dep in deps {
+                if let Some(path) = dep.strip_prefix(cache_key::FILE_DEP) {
+                    if path.starts_with(crate::store::path_placeholders::PROFILE_TOKEN) {
+                        continue;
+                    }
+                    let path = self.cwd.join(self.placeholders.decode(path));
+                    let mtime = std::fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .with_context(|| format!("{} disappeared during the compile", path.display()))?;
+                    if edited_during(mtime, started) {
+                        bail!("{} changed during the compile", path.display());
+                    }
                 }
             }
-        }
+            Ok(())
+        };
+        check_sources_fresh(&env_deps)?;
+        let mut prehashed = std::collections::HashMap::new();
         if self.cacheable.kind == UnitKind::Executable {
             let incremental_dir = inv
                 .tokens
@@ -680,14 +746,14 @@ impl Job<'_> {
                     out_dir,
                     stem,
                     incremental_dir: incremental_dir.as_deref(),
-                    sysroot: &self.sysroot,
+                    sysroot: &self.toolchain.sysroot,
                 },
                 &self.placeholders,
             )?;
             executable::add_own_objects(&mut pending, out_dir, link.own_objects)?;
             executable::check_size(&pending, self.settings.executable_cache_max_entry_mb)?;
             let binary = out_dir.join(crate::platform::exe_name(stem));
-            baked_paths::key_baked_paths(
+            prehashed = baked_paths::key_baked_paths_with_hashes(
                 &mut env_deps,
                 &[binary.as_path()],
                 &self.env,
@@ -697,14 +763,17 @@ impl Job<'_> {
         } else if self.cacheable.source_kind == SourceKind::Local {
             check_workspace_entry_size(&pending, self.settings.workspace_cache_max_entry_mb)?;
             if self.cacheable.kind == UnitKind::Library {
-                // The rlib (or proc-macro dylib) carries everything rustc
-                // wrote; the rmeta is a copy of its metadata.
-                let libraries: Vec<&Path> = pending
+                // Prefer non-.rmeta library outputs when present (rlib / proc-macro
+                // carries everything rustc wrote); fall back to .rmeta on `cargo check`.
+                let mut libraries: Vec<&Path> = pending
                     .iter()
                     .filter(|(name, ..)| !name.ends_with(".rmeta"))
                     .map(|(_, path, _)| path.as_path())
                     .collect();
-                baked_paths::key_baked_paths(
+                if libraries.is_empty() {
+                    libraries = pending.iter().map(|(_, path, _)| path.as_path()).collect();
+                }
+                prehashed = baked_paths::key_baked_paths_with_hashes(
                     &mut env_deps,
                     &libraries,
                     &self.env,
@@ -712,15 +781,25 @@ impl Job<'_> {
                 )?;
             }
         }
+        // Compute tier-2 key before ingesting large outputs and re-check source
+        // freshness afterwards to close the TOCTOU window where a source edit
+        // lands between compile end and hashing.
+        let (key, tier2_fields) = cache_key::tier2_traced(
+            &self.tier1,
+            &env_deps,
+            &self.env,
+            &self.placeholders,
+            &self.cwd,
+        );
+        check_sources_fresh(&env_deps)?;
         self.store.ensure_room(self.settings.min_free_disk_pct)?;
         let mut outputs = Vec::new();
         for (name, path, mode) in pending {
-            let (object, size) = if self.rust_action_cache {
-                self.store.ingest_verified_object(&path)?
-            } else {
-                self.store.ingest_object(&path)?
-            };
-            if self.settings.cow_mode != CowMode::Hardlink {
+            let pre = prehashed.remove(&path);
+            let (object, size) =
+                self.store
+                    .ingest_object_prehashed(&path, pre, self.rust_action_cache)?;
+            if self.settings.cow_mode != CowMode::Hardlink && is_extern_stampable(&name) {
                 stamped.push((path, object.clone()));
             }
             outputs.push(OutputFile {
@@ -730,13 +809,6 @@ impl Job<'_> {
                 mode,
             });
         }
-        let (key, tier2_fields) = cache_key::tier2_traced(
-            &self.tier1,
-            &env_deps,
-            &self.env,
-            &self.placeholders,
-            &self.cwd,
-        );
         let entry = Entry {
             version: ENTRY_VERSION,
             key: key.clone(),
@@ -771,8 +843,10 @@ impl Job<'_> {
                 }
             }
         } else {
-            self.store.write_manifest(&self.tier1, &manifest)?;
+            // Write entry before manifest so a failed entry write never leaves
+            // a manifest pointing to a missing entry.
             self.store.write_entry(&entry)?;
+            self.store.write_manifest(&self.tier1, &manifest)?;
         }
         for (path, object) in &stamped {
             let _ = extern_identity::stamp(path, object);
@@ -789,7 +863,7 @@ impl Job<'_> {
                 crate_name: entry.crate_name.clone(),
                 unit: self.unit.clone(),
                 created: entry.created,
-                tier1_fields: self.tier1_fields.clone(),
+                tier1_fields: self.get_tier1_fields(inv).to_vec(),
                 tier2_fields,
             },
         );
@@ -818,8 +892,19 @@ fn is_finished_rust_library(name: &str) -> bool {
     name.ends_with(".rlib") || name.ends_with(".rmeta")
 }
 
-/// True when one of the invocation's `--remap-path-prefix` rules rewrites
-/// paths under (or above) `dir`.
+/// Only files that can later be passed as `--extern` or `link:` inputs need
+/// the `user.naspeed.id` xattr stamp (skipping `.rcgu.o`, `.dSYM/*`, etc.).
+fn is_extern_stampable(name: &str) -> bool {
+    name.ends_with(".rlib")
+        || name.ends_with(".rmeta")
+        || name.ends_with(".dylib")
+        || name.ends_with(".so")
+        || name.ends_with(".dll")
+        || name.ends_with(".a")
+}
+
+/// True when one of the invocation's `--remap-path-prefix` rules already covers
+/// `dir` (i.e. `from` is `dir` or an ancestor of `dir`).
 fn remaps_path(inv: &RustcInvocation, dir: &Path) -> bool {
     inv.tokens
         .iter()
@@ -831,10 +916,7 @@ fn remaps_path(inv: &RustcInvocation, dir: &Path) -> bool {
                 .split_once('=')
                 .map(|(from, _)| from.to_owned())
         })
-        .any(|from| {
-            let from = Path::new(&from);
-            dir.starts_with(from) || from.starts_with(dir)
-        })
+        .any(|from| dir.starts_with(Path::new(&from)))
 }
 
 /// True when an input with mtime `t` may have changed after a compile that

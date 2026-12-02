@@ -30,12 +30,27 @@ const TYPICAL_FLOOR_BYTES: u64 = 128 * 1024 * 1024;
 pub fn job_key(args: &[OsString]) -> Option<String> {
     let mut crate_name = None;
     let mut test = false;
+    let mut bin = false;
     let mut link = false;
     let mut opt = "0".to_owned();
     let mut it = args.iter().map(|a| a.to_string_lossy());
     while let Some(arg) = it.next() {
         match arg.as_ref() {
             "--crate-name" => crate_name = it.next().map(|v| v.into_owned()),
+            "--crate-type" => {
+                if let Some(v) = it.next()
+                    && v.split(',').any(|k| k == "bin")
+                {
+                    bin = true;
+                }
+            }
+            "--emit" => {
+                if let Some(v) = it.next()
+                    && v.split(',').any(|k| k == "link")
+                {
+                    link = true;
+                }
+            }
             "--test" => test = true,
             "-C" => {
                 if let Some(v) = it.next()
@@ -45,39 +60,73 @@ pub fn job_key(args: &[OsString]) -> Option<String> {
                 }
             }
             a => {
-                if let Some(emit) = a.strip_prefix("--emit=") {
-                    link = emit.split(',').any(|k| k == "link");
+                if let Some(name) = a.strip_prefix("--crate-name=") {
+                    crate_name = Some(name.to_owned());
+                } else if let Some(ct) = a.strip_prefix("--crate-type=") {
+                    if ct.split(',').any(|k| k == "bin") {
+                        bin = true;
+                    }
+                } else if let Some(emit) = a.strip_prefix("--emit=") {
+                    if emit.split(',').any(|k| k == "link") {
+                        link = true;
+                    }
                 } else if let Some(level) = a.strip_prefix("-Copt-level=") {
                     opt = level.to_owned();
                 }
             }
         }
     }
-    let kind = if test { "test" } else { "lib" };
+    let kind = if test {
+        "test"
+    } else if bin {
+        "bin"
+    } else {
+        "lib"
+    };
     let emit = if link { "link" } else { "meta" };
     crate_name.map(|c| format!("{c}:{kind}:{emit}:o{opt}"))
 }
 
-fn open(config_dir: &Path) -> rusqlite::Result<Connection> {
+fn open_readonly(config_dir: &Path) -> rusqlite::Result<Connection> {
+    let path = config_dir.join("rustc-memory.sqlite");
+    let conn = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(Duration::from_millis(500))?;
+    Ok(conn)
+}
+
+fn open_rw(config_dir: &Path) -> rusqlite::Result<Connection> {
     let _ = std::fs::create_dir_all(config_dir);
-    let conn = Connection::open(config_dir.join("rustc-memory.sqlite"))?;
+    let path = config_dir.join("rustc-memory.sqlite");
+    let existed = path.is_file();
+    let conn = Connection::open(&path)?;
     conn.busy_timeout(Duration::from_secs(2))?;
-    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    if !existed {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+    }
+    ensure_schema(&conn)?;
+    Ok(conn)
+}
+
+fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS peaks (
              key TEXT PRIMARY KEY,
              peak_bytes INTEGER NOT NULL,
              samples INTEGER NOT NULL DEFAULT 1,
              updated INTEGER NOT NULL
-         );",
-    )?;
-    Ok(conn)
+         );
+         CREATE INDEX IF NOT EXISTS peaks_by_bytes ON peaks(peak_bytes);",
+    )
 }
 
 /// Learned peak for `key`; for an unknown job the typical learned peak, or
 /// the default when too little is known or the database is unreadable.
 pub fn estimate(config_dir: &Path, key: Option<&str>) -> u64 {
-    let Ok(conn) = open(config_dir) else {
+    let Ok(conn) = open_readonly(config_dir) else {
         return DEFAULT_ESTIMATE_BYTES;
     };
     let known = key.and_then(|k| {
@@ -128,21 +177,24 @@ pub fn blend(old: u64, sample: u64) -> u64 {
 /// optimisation, never a reason to fail a build.
 pub fn record(config_dir: &Path, key: &str, sample: u64) {
     let result = (|| -> rusqlite::Result<()> {
-        let conn = open(config_dir)?;
-        let old: Option<i64> = conn
-            .query_row("SELECT peak_bytes FROM peaks WHERE key = ?1", [key], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        let new = old.map_or(sample, |o| blend(o.max(0) as u64, sample));
+        let conn = open_rw(config_dir)?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
+        let sample = sample.min(i64::MAX as u64) as i64;
+        // Single atomic upsert+blend avoids a SELECT/UPDATE TOCTOU race and
+        // matches `blend(old, sample)`.
         conn.execute(
             "INSERT INTO peaks (key, peak_bytes, samples, updated) VALUES (?1, ?2, 1, ?3)
-             ON CONFLICT(key) DO UPDATE SET peak_bytes = ?2, samples = samples + 1, updated = ?3",
-            params![key, new as i64, now],
+             ON CONFLICT(key) DO UPDATE SET
+               peak_bytes = CASE
+                 WHEN excluded.peak_bytes >= peaks.peak_bytes THEN excluded.peak_bytes
+                 ELSE peaks.peak_bytes - (peaks.peak_bytes - excluded.peak_bytes) / 8
+               END,
+               samples = peaks.samples + 1,
+               updated = excluded.updated",
+            params![key, sample, now],
         )?;
         Ok(())
     })();
@@ -153,7 +205,7 @@ pub fn record(config_dir: &Path, key: &str, sample: u64) {
 
 /// The `n` jobs with the largest learned peaks, for `naspeed status`.
 pub fn heaviest(config_dir: &Path, n: usize) -> Vec<(String, u64)> {
-    let Ok(conn) = open(config_dir) else {
+    let Ok(conn) = open_readonly(config_dir) else {
         return Vec::new();
     };
     let Ok(mut stmt) =

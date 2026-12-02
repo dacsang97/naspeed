@@ -40,14 +40,20 @@ impl TreeSampler {
             std::thread::Builder::new()
                 .name("naspeed-tree-sampler".into())
                 .spawn(move || {
+                    #[cfg(target_os = "macos")]
                     let mut banded = HashMap::new();
+                    let mut interval = Duration::from_millis(25);
                     while !stop.load(Ordering::Relaxed) {
                         let pids = process_tree::tree(root);
+                        #[cfg(target_os = "macos")]
                         if let Some(dir) = &background {
                             keep_band(&pids, super::foreground_active(dir), &mut banded);
                         }
+                        #[cfg(not(target_os = "macos"))]
+                        let _ = &background;
                         peak.fetch_max(footprint(root, &pids), Ordering::Relaxed);
-                        std::thread::park_timeout(INTERVAL);
+                        std::thread::park_timeout(interval);
+                        interval = (interval * 2).min(INTERVAL);
                     }
                 })
                 .ok()

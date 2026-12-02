@@ -349,6 +349,9 @@ fn sdk_identity(sdk: &str, q: &LinkerQuery) -> Result<(String, PathBuf)> {
                 q.cwd,
                 q.env,
             )?;
+            if !out.starts_with("status:0\n") {
+                anyhow::bail!("xcrun failed for {sdk} SDK: {out}");
+            }
             let path = out
                 .lines()
                 .nth(1)
@@ -848,6 +851,16 @@ pub fn link_dep_content(encoded: &str, ph: &Placeholders, cwd: &Path) -> String 
         return "\0invalid".into();
     }
     let path = cwd.join(ph.decode(encoded));
+    // Fast path for target-dir artifacts: check metadata + xattr memo before
+    // opening the file (saves 300-500 open/fstat/close syscalls per exe hit).
+    if encoded.starts_with(PROFILE_TOKEN)
+        && let Ok(meta) = std::fs::metadata(&path)
+        && meta.is_file()
+        && meta.len() <= MAX_LINK_INPUT_BYTES
+        && let Some(hash) = extern_identity::memoised_with_meta(&path, &meta)
+    {
+        return hash;
+    }
     let Ok((file, meta)) = open_regular_file(&path) else {
         return "\0missing".into();
     };

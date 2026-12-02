@@ -82,11 +82,13 @@ impl Drop for Lease {
 }
 
 fn new_id() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)
         .as_nanos();
-    format!("{}.{}", std::process::id(), nanos)
+    format!("{}.{}.{seq}", std::process::id(), nanos)
 }
 
 /// Hold a lease on `key`. The file's exclusive lock is the liveness signal:
@@ -197,28 +199,54 @@ pub fn id_active(store: &Store, id: &str, grace: Duration) -> bool {
     })
 }
 
-/// Remove dead lease files: unlocked and older than `grace` (a holder's
-/// file is never older than its own lifetime). Returns the count removed.
+/// Remove dead lease files (and idle `write.lock` files + empty key dirs)
+/// that are unlocked and older than `grace`. Returns the count of dead
+/// lease files removed.
 pub fn sweep_dead(store: &Store, grace: Duration, dry_run: bool) -> usize {
     let mut removed = 0;
     let Ok(keys) = fs::read_dir(store.leases_dir()) else {
         return 0;
     };
     for key_dir in keys.flatten() {
-        let Ok(entries) = fs::read_dir(key_dir.path()) else {
+        let dir_path = key_dir.path();
+        let Ok(entries) = fs::read_dir(&dir_path) else {
             continue;
         };
+        let mut has_live = false;
+        let mut write_lock = None;
         for e in entries.flatten() {
             let path = e.path();
+            if path.file_name().and_then(|n| n.to_str()) == Some("write.lock") {
+                write_lock = Some(path);
+                continue;
+            }
             if path.extension().and_then(|x| x.to_str()) != Some(LEASE_EXT) {
+                has_live = true;
                 continue;
             }
             if file_live(&path, grace) {
+                has_live = true;
                 continue;
             }
             removed += 1;
             if !dry_run {
                 let _ = crate::platform::remove_file(&path);
+            }
+        }
+        if !has_live && !dry_run {
+            let can_remove_dir = match write_lock {
+                Some(lock_path) => {
+                    if !file_live(&lock_path, grace) {
+                        let _ = crate::platform::remove_file(&lock_path);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => true,
+            };
+            if can_remove_dir {
+                let _ = fs::remove_dir(&dir_path);
             }
         }
     }

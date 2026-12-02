@@ -60,6 +60,41 @@ pub fn redirect_out_dir(args: &[OsString], out_dir: &Path) -> Vec<OsString> {
     out
 }
 
+/// Replace `link` with `obj` inside `--emit=...` for executable warm-ups so
+/// rustc runs full codegen and writes the finalized `-C incremental` session
+/// without spending time/disk linking a 100+ MB binary into `/tmp`.
+pub(crate) fn strip_executable_link(args: &[OsString]) -> Vec<OsString> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg == "--emit" {
+            out.push(arg.clone());
+            if let Some(val) = it.next() {
+                out.push(replace_link_with_obj(val));
+            }
+        } else if let Some(rest) = arg.to_str().and_then(|s| s.strip_prefix("--emit=")) {
+            let mut v = OsString::from("--emit=");
+            v.push(replace_link_with_obj(&OsString::from(rest)));
+            out.push(v);
+        } else {
+            out.push(arg.clone());
+        }
+    }
+    out
+}
+
+fn replace_link_with_obj(val: &OsString) -> OsString {
+    let Some(s) = val.to_str() else {
+        return val.clone();
+    };
+    let mut kinds: Vec<&str> = s
+        .split(',')
+        .map(|k| if k == "link" { "obj" } else { k })
+        .collect();
+    kinds.dedup();
+    OsString::from(kinds.join(","))
+}
+
 /// Start the warm-up and return at once (the wrapper must not wait).
 /// `args` are the expanded rustc arguments the wrapper would have run.
 pub fn spawn(program: &Path, args: &[OsString]) {
@@ -77,12 +112,18 @@ pub fn spawn(program: &Path, args: &[OsString]) {
         .env_remove("CARGO_MAKEFLAGS")
         .env_remove("MAKEFLAGS")
         .env_remove("MFLAGS");
-    // The wrapper's parent is the cargo running this build.
+    // Detach into its own process group so a parent `ns dev` stopping cargo's
+    // process group after cargo exits never kills or waits on warm-ups.
     #[cfg(unix)]
-    cmd.env(
-        AFTER_PID_ENV,
-        std::os::unix::process::parent_id().to_string(),
-    );
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+        // The wrapper's parent is the cargo running this build.
+        cmd.env(
+            AFTER_PID_ENV,
+            std::os::unix::process::parent_id().to_string(),
+        );
+    }
     match cmd.spawn() {
         Ok(child) => tracing::debug!(
             crate_name = crate_name(args).unwrap_or_default(),

@@ -17,6 +17,7 @@ use tracing::info;
 use crate::config::Settings;
 use crate::gc::{cargo_build_lock, target_dedup, target_sweep};
 use crate::store::cow_copy;
+use crate::store::key_lock::{self, Mode};
 
 #[path = "../compiler/patch_gc.rs"]
 mod patch_gc;
@@ -24,8 +25,19 @@ mod patch_gc;
 /// Minimum spacing between sweeps of one profile dir.
 pub const INTERVAL: Duration = Duration::from_secs(4 * 3600);
 
-/// Stamp the wrapper touches when it spawns this command. Sibling of the
-/// profile dir's own files, under cargo's own marker area.
+/// PID of the cargo process that triggered this sweep; wait for it to finish
+/// before acquiring cargo's build lock so the sweep actually runs instead of
+/// immediately bailing on the active build lock.
+const AFTER_PID_ENV: &str = "NASPEED_SWEEP_AFTER_PID";
+const MAX_WAIT_FOR_CARGO: Duration = Duration::from_secs(10 * 60);
+
+/// Single-instance lock file preventing concurrent `__sweep-target` spawns
+/// for the same profile dir.
+fn sweep_lock_path(profile_dir: &Path) -> PathBuf {
+    profile_dir.join(".naspeed-sweep.lock")
+}
+
+/// Stamp updated only after a sweep actually succeeds.
 pub fn stamp_path(profile_dir: &Path) -> std::path::PathBuf {
     profile_dir.join(".naspeed-sweep-stamp")
 }
@@ -57,6 +69,20 @@ pub fn run(profile_dir: &Path) -> anyhow::Result<u8> {
     if std::env::var_os("NASPEED_NO_AUTO_GC").is_some() || !profile_dir.is_dir() {
         return Ok(0);
     }
+    let Ok(Some(_instance)) = key_lock::try_lock(&sweep_lock_path(profile_dir), Mode::Exclusive)
+    else {
+        return Ok(0);
+    };
+    if !due(profile_dir) {
+        return Ok(0);
+    }
+    crate::platform::lower_priority();
+    if let Some(pid) = std::env::var(AFTER_PID_ENV)
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+    {
+        wait_for_exit(pid, MAX_WAIT_FOR_CARGO);
+    }
     let settings = Settings::load();
     let age_days = settings.store_max_age_days;
     let max_age =
@@ -70,7 +96,7 @@ pub fn run(profile_dir: &Path) -> anyhow::Result<u8> {
         eprintln!("ns sweep: lazy cache sweep skipped: {error}");
     }
     // Cargo still building: leave everything for the next due check. The
-    // stamp stays old so a later rustc re-triggers.
+    // stamp stays old because we only touch it after a sweep succeeds.
     let Some(_locks) = cargo_build_lock::lock_profile_dir(profile_dir) else {
         return Ok(0);
     };
@@ -90,24 +116,61 @@ pub fn run(profile_dir: &Path) -> anyhow::Result<u8> {
     Ok(0)
 }
 
+fn wait_for_exit(pid: u32, max: Duration) {
+    let deadline = std::time::Instant::now() + max;
+    while process_alive(pid) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid <= 1 {
+        return false;
+    }
+    // SAFETY: kill with signal 0 sends nothing.
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+fn process_alive(_pid: u32) -> bool {
+    false
+}
+
 /// Detached spawn used by the wrapper. Cheap when not due: one stat.
-/// Returns without waiting; cargo's lock makes the sweep skip itself when
-/// it would race this build.
+/// Uses a non-blocking lock probe to avoid spawn storms without bumping the
+/// stamp prematurely (the stamp is updated only once the sweep succeeds).
 pub fn maybe_spawn(profile_dir: &Path) {
     if std::env::var_os("NASPEED_NO_AUTO_GC").is_some() || !due(profile_dir) {
         return;
     }
-    // Claim the interval up front; losing a race with another wrapper only
-    // means one extra stat next time.
-    touch(profile_dir);
+    // If another `__sweep-target` is already waiting/running, skip spawning.
+    let Ok(Some(probe)) = key_lock::try_lock(&sweep_lock_path(profile_dir), Mode::Exclusive)
+    else {
+        return;
+    };
+    drop(probe);
     let Ok(exe) = std::env::current_exe() else { return };
-    let _ = std::process::Command::new(exe)
-        .arg("__sweep-target")
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("__sweep-target")
         .arg(profile_dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+        cmd.env(
+            AFTER_PID_ENV,
+            std::os::unix::process::parent_id().to_string(),
+        );
+    }
+    let _ = cmd.spawn();
 }
 
 /// Generations to retain per binary owner beyond live/leased ones.
@@ -129,12 +192,9 @@ fn sweep_lazy_cache(profile_dir: &Path) -> anyhow::Result<()> {
     if !deps.is_dir() {
         return Ok(());
     }
-    let Ok((_lock, exclusive)) = patch_gc::begin(&deps, true) else {
+    let Ok(Some(_lock)) = patch_gc::try_begin_exclusive(&deps) else {
         return Ok(());
     };
-    if !exclusive {
-        return Ok(());
-    }
     let Some(keep) = NonZeroUsize::new(LAZY_KEEP) else {
         return Ok(());
     };
@@ -166,19 +226,24 @@ fn sweep_lazy_cache(profile_dir: &Path) -> anyhow::Result<()> {
                 .or_insert(nonce);
         }
     }
+    let has_orphans = gens.iter().any(|(_, _, lease)| lease.is_none());
     for (nonce, path, lease) in gens {
         let Some(owner) = lease else { continue };
         if newest_by_owner.get(&owner) == Some(&nonce) {
             owners.insert(owner, Some(path));
         }
     }
-    for (owner, current) in owners {
-        patch_gc::sweep(
-            &deps,
-            current.as_deref().unwrap_or(&deps),
-            std::ffi::OsStr::from_bytes(&owner),
-            keep,
-        )?;
+    if owners.is_empty() && has_orphans {
+        patch_gc::sweep(&deps, &deps, std::ffi::OsStr::new(""), keep)?;
+    } else {
+        for (owner, current) in owners {
+            patch_gc::sweep(
+                &deps,
+                current.as_deref().unwrap_or(&deps),
+                std::ffi::OsStr::from_bytes(&owner),
+                keep,
+            )?;
+        }
     }
     Ok(())
 }

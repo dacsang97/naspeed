@@ -269,7 +269,7 @@ fn bundle(config: &Config) -> io::Result<Option<(PathBuf, bool)>> {
         for flag in rpath(&libstd_dir) {
             cmd.arg(format!("-Clink-arg={flag}"));
         }
-        for (alias, path) in externs {
+        for (alias, path) in &externs {
             writeln!(source, "extern crate r#{alias} as _;").unwrap();
             cmd.arg("--extern")
                 .arg(format!("{alias}={}", path.display()));
@@ -288,21 +288,23 @@ fn bundle(config: &Config) -> io::Result<Option<(PathBuf, bool)>> {
                 String::from_utf8_lossy(&result.stderr).into_owned(),
             ));
         }
-        // The manifest is a stat snapshot of every file rustc reported
-        // reading. A hit re-stats them; a vanished or touched input misses.
+        // The manifest is a stat snapshot of every non-content-hashed file
+        // rustc reported reading. Direct extern `.rlib`s are already content-
+        // hashed into the bundle filename key via `DigestMemo`, so excluding
+        // them here ensures identical-byte rewrites / CoW clone-restores hit.
+        let hashed_externs: std::collections::HashSet<&Path> =
+            externs.iter().map(|(_, p)| p.as_path()).collect();
         let mut text = String::new();
         if let Ok(depinfo) = fs::read_to_string(&dep) {
-            for file in depinfo.split([' ', '\\', '\n']) {
-                if file.is_empty() || !file.starts_with('/') || file.ends_with(".dylib") {
+            for file in parse_depinfo_paths(&depinfo) {
+                if !file.starts_with('/') {
                     continue;
                 }
-                // Inputs that lived only in the stage dir (the generated
-                // bundle.rs, response files) vanish with it; the extern key
-                // already covers what they encode.
-                if Path::new(file).starts_with(&stage) {
+                let p = Path::new(&file);
+                if p == output || p.starts_with(&stage) || hashed_externs.contains(p) {
                     continue;
                 }
-                if let Ok(meta) = fs::metadata(file) {
+                if let Ok(meta) = fs::metadata(p) {
                     let _ = writeln!(
                         text,
                         "{}\t{}\t{}\t{}",
@@ -361,6 +363,38 @@ fn bundle(config: &Config) -> io::Result<Option<(PathBuf, bool)>> {
     let _ = fs::remove_dir_all(stage);
     result?;
     Ok(Some((image, false)))
+}
+
+/// Parse paths from a rustc `.d` dep-info file, preserving Makefile-escaped
+/// spaces (`\ `).
+fn parse_depinfo_paths(depinfo: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in depinfo.lines() {
+        let Some((_, deps)) = line.split_once(": ") else {
+            continue;
+        };
+        let mut cur = String::new();
+        let mut chars = deps.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                }
+                ' ' | '\t' => {
+                    if !cur.is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    }
+                }
+                _ => cur.push(c),
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+    }
+    out
 }
 
 /// Every recorded input must still exist with the same size and mtime.

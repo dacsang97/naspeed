@@ -19,6 +19,9 @@ pub fn run(args: GcArgs) -> Result<u8> {
     let settings = Settings::load();
     let only_store = !args.targets && !args.dedup;
     let verb = if args.dry_run { "would free" } else { "freed" };
+    if args.auto {
+        crate::platform::lower_priority();
+    }
     for root in &settings.stores {
         if !root.is_dir() {
             crate::ui_warn!("store missing, skipped"; path = root.display());
@@ -27,7 +30,16 @@ pub fn run(args: GcArgs) -> Result<u8> {
         let store = Store::open(root, settings.cow_mode)?;
         crate::ui_info!("store"; path = root.display());
         let _store = crate::ui::indent();
-        let lock = store.exclusive_lock()?;
+        // Auto-gc must not stall active foreground builds behind an exclusive
+        // store lock; skip if another build or GC holds the store right now.
+        let lock = if args.auto {
+            let Some(l) = store.try_exclusive_lock()? else {
+                continue;
+            };
+            l
+        } else {
+            store.exclusive_lock()?
+        };
         let mut conn = usage_log::open_index(root)?;
         usage_log::merge(root, &mut conn)?;
 
@@ -37,7 +49,14 @@ pub fn run(args: GcArgs) -> Result<u8> {
             let age_days = args.max_age_days.unwrap_or(settings.store_max_age_days);
             let max_age =
                 (age_days > 0.0).then(|| std::time::Duration::from_secs_f64(age_days * 86_400.0));
-            let r = store_lru::run(&store, cap, max_age, args.dry_run, store_lru::GRACE)?;
+            let r = store_lru::run_with_conn(
+                &store,
+                &mut conn,
+                cap,
+                max_age,
+                args.dry_run,
+                store_lru::GRACE,
+            )?;
             crate::ui_info!(format!("trimmed the store, {verb} {} logical", human(r.bytes_freed));
                 entries_before = r.entries_before, size_before = human(r.bytes_before),
                 entries_removed = r.entries_removed, objects_removed = r.objects_removed,
@@ -47,10 +66,8 @@ pub fn run(args: GcArgs) -> Result<u8> {
                 "blocks still cloned into target/ dirs stay allocated until those files go too"
             );
         }
-        // Target-dir work does not need the store lock; release it so builds
-        // continue while we walk target dirs.
-        drop(lock);
         if args.auto {
+            drop(lock);
             continue;
         }
 
@@ -60,18 +77,24 @@ pub fn run(args: GcArgs) -> Result<u8> {
             .collect();
         let (live, gone): (Vec<PathBuf>, Vec<PathBuf>) =
             targets.into_iter().partition(|t| t.is_dir());
+        // Mutate `index.sqlite` while still holding the exclusive store lock.
         if !gone.is_empty() && !args.dry_run {
+            let tx = conn.transaction()?;
             for t in &gone {
-                conn.execute(
+                tx.execute(
                     "DELETE FROM targets WHERE profile_dir = ?1",
                     params![t.to_string_lossy()],
                 )?;
             }
+            tx.commit()?;
             crate::ui_info!(format!(
                 "forgot {} target dirs that no longer exist",
                 gone.len()
             ));
         }
+        // Target-dir work does not need the store lock; release it so builds
+        // continue while we walk target dirs.
+        drop(lock);
 
         let mut locked: Vec<(PathBuf, Vec<_>)> = Vec::new();
         let mut busy = 0;

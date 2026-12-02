@@ -301,11 +301,12 @@ pub fn read_verified(store: &Store, digest: &str) -> Option<Tree> {
     if tree.version != TREE_VERSION || tree_digest(&tree.entries) != digest {
         return None;
     }
+    let paths: Vec<&str> = tree.entries.iter().map(|e| e.path.as_str()).collect();
+    if validate_paths(&paths).is_err() {
+        return None;
+    }
     for e in &tree.entries {
         if e.kind == EntryKind::Symlink {
-            if validate_path(&e.path).is_err() {
-                return None;
-            }
             continue;
         }
         if !super::action_cache::verify_object(store, &e.digest, e.size) {

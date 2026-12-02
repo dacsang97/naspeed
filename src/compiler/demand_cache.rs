@@ -54,6 +54,9 @@ impl Cache {
         {
             return None;
         }
+        // Must only mark the DepNode green AFTER validating the cached payload:
+        // returning None after `try_mark_green` causes rustc to panic when it
+        // subsequently forces `CompileCodegenUnit`.
         tcx.dep_graph
             .try_mark_green(tcx, &unit.codegen_dep_node(tcx))?;
         self.products.insert(id, product);

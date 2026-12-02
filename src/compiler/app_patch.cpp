@@ -15,6 +15,7 @@
 #include "llvm/Object/MachO.h"
 #include "llvm/Object/SymbolicFile.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/Program.h"
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/TargetSelect.h"
@@ -95,6 +96,13 @@ void forward(Module &module, Function &body, unsigned index) {
   stub->removeFnAttr(Attribute::Speculatable);
   stub->removeFnAttr(Attribute::Memory);
   stub->removeFnAttr(Attribute::NoSync);
+  // A live patch may introduce panics/unwinds, recursion, or allocations that
+  // the initial body did not have; never copy non-ABI inference attrs.
+  stub->removeFnAttr(Attribute::NoUnwind);
+  stub->removeFnAttr(Attribute::WillReturn);
+  stub->removeFnAttr(Attribute::NoFree);
+  stub->removeFnAttr(Attribute::NoRecurse);
+  stub->removeFnAttr(Attribute::MustProgress);
   body.replaceAllUsesWith(stub);
   body.setLinkage(GlobalValue::ExternalLinkage);
   body.setVisibility(GlobalValue::DefaultVisibility);
@@ -133,29 +141,35 @@ void forward(Module &module, Function &body, unsigned index) {
                             AtomicOrdering::Release);
   };
 
-  CallBase *call;
-  if (body.doesNotThrow()) {
-    call = builder.CreateCall(body.getFunctionType(), procedure, args);
-  } else {
-    auto *normal = BasicBlock::Create(module.getContext(), "", stub);
-    auto *cleanup = BasicBlock::Create(module.getContext(), "", stub);
-    if (body.hasPersonalityFn())
-      stub->setPersonalityFn(body.getPersonalityFn());
-    else {
-      auto *type = FunctionType::get(builder.getInt32Ty(), true);
-      auto personality = module.getOrInsertFunction("rust_eh_personality", type);
-      stub->setPersonalityFn(cast<Constant>(personality.getCallee()));
-    }
-    call = builder.CreateInvoke(body.getFunctionType(), procedure, normal, cleanup, args);
-    builder.SetInsertPoint(cleanup);
-    auto *landing = builder.CreateLandingPad(StructType::get(ptr, builder.getInt32Ty()), 0);
-    landing->setCleanup(true);
-    release();
-    builder.CreateResume(landing);
-    builder.SetInsertPoint(normal);
+  // Always emit invoke + cleanup landingpad so a live-patched body that starts
+  // unwinding still releases its dispatch reader count cleanly.
+  auto *normal = BasicBlock::Create(module.getContext(), "", stub);
+  auto *cleanup = BasicBlock::Create(module.getContext(), "", stub);
+  if (body.hasPersonalityFn())
+    stub->setPersonalityFn(body.getPersonalityFn());
+  else {
+    auto *type = FunctionType::get(builder.getInt32Ty(), true);
+    auto personality = module.getOrInsertFunction("rust_eh_personality", type);
+    stub->setPersonalityFn(cast<Constant>(personality.getCallee()));
   }
+  CallBase *call =
+      builder.CreateInvoke(body.getFunctionType(), procedure, normal, cleanup, args);
+  builder.SetInsertPoint(cleanup);
+  auto *landing = builder.CreateLandingPad(StructType::get(ptr, builder.getInt32Ty()), 0);
+  landing->setCleanup(true);
+  release();
+  builder.CreateResume(landing);
+  builder.SetInsertPoint(normal);
   call->setCallingConv(body.getCallingConv());
   call->setAttributes(body.getAttributes());
+  call->removeFnAttr(Attribute::NoUnwind);
+  call->removeFnAttr(Attribute::WillReturn);
+  call->removeFnAttr(Attribute::NoFree);
+  call->removeFnAttr(Attribute::NoRecurse);
+  call->removeFnAttr(Attribute::MustProgress);
+  call->removeFnAttr(Attribute::Speculatable);
+  call->removeFnAttr(Attribute::Memory);
+  call->removeFnAttr(Attribute::NoSync);
   release();
   if (body.getReturnType()->isVoidTy())
     builder.CreateRetVoid();
@@ -183,13 +197,12 @@ std::string key(Module &module, StringRef base = {},
                 const std::set<std::string> *imports = nullptr) {
   SHA256 digest;
   digest.update(base);
-  // Hash the printed IR, not bitcode: the writer embeds use-list and
-  // operand ordering that varies between runs over identical IR.
+  // Stream printed IR directly into SHA-256 without buffering a multi-MB
+  // std::string in memory (printed IR avoids nondeterministic bitcode use-list
+  // ordering across identical runs).
   {
-    std::string text;
-    raw_string_ostream os(text);
+    BitcodeHash os(digest);
     module.print(os, nullptr);
-    digest.update(text);
   }
   // Export/import policy is a linker input even when the LLVM linkage
   // and visibility of a newly referenced base symbol are already correct.
@@ -276,22 +289,27 @@ static bool loadScan(StringRef cache, StringRef key, Scan &scan) {
 static void storeScan(StringRef cache, StringRef key, const Scan &scan) {
   SmallString<256> path(cache);
   sys::path::append(path, "scan-" + key);
-  SmallString<256> stage(cache);
-  sys::path::append(stage, "scan-stage");
-  std::error_code error;
-  raw_fd_ostream out(stage, error, sys::fs::OF_None);
-  if (error)
+  SmallString<256> pattern(path);
+  pattern += ".%%%%%%";
+  auto temp = sys::fs::TempFile::create(pattern);
+  if (!temp) {
+    consumeError(temp.takeError());
     return;
+  }
+  raw_fd_ostream out(temp->FD, /*shouldClose=*/false);
   for (const auto &name : scan.defined)
     out << "d " << name << '\n';
   for (const auto &name : scan.undefined)
     out << "u " << name << '\n';
   for (const auto &name : scan.all)
     out << "a " << name << '\n';
-  out.close();
-  if (out.has_error())
+  out.flush();
+  if (out.has_error()) {
+    consumeError(temp->discard());
     return;
-  sys::fs::rename(stage, path);
+  }
+  if (auto err = temp->keep(path))
+    consumeError(std::move(err));
 }
 
 // The base link only needs to know "did this unit change"; cargo already
@@ -402,6 +420,7 @@ Error prepare(StringRef manifest, StringRef work, StringRef cache, StringRef sel
   // Selector resolution runs on the Mach-O defined table: a Rust leaf name
   // has exactly one owning unit. IR names drop the Mach-O underscore.
   SmallVector<Function *, 4> selected(wanted.size(), nullptr);
+  SmallVector<unsigned, 4> matchCount(wanted.size(), 0);
   std::map<std::pair<unsigned, unsigned>, StringRef> owners;
   for (unsigned u = 0; u < scans.size(); ++u) {
     for (const auto &defined : scans[u].all) {
@@ -413,15 +432,14 @@ Error prepare(StringRef manifest, StringRef work, StringRef cache, StringRef sel
         continue;
       auto leaf = StringRef(demangled.get()).rsplit("::").second;
       for (size_t i = 0; i < wanted.size(); ++i)
-        if (wanted[i] == leaf)
+        if (wanted[i] == leaf) {
           owners[{u, i}] = defined;
+          ++matchCount[i];
+        }
     }
   }
   for (unsigned i = 0; i < wanted.size(); ++i) {
-    unsigned count = 0;
-    for (unsigned u = 0; u < scans.size(); ++u)
-      count += owners.count({u, i});
-    if (count != 1)
+    if (matchCount[i] != 1)
       return refuse(Twine("Rust function not found (expected a unique v0 symbol): ") + wanted[i]);
   }
 
@@ -611,8 +629,11 @@ Error prepare(StringRef manifest, StringRef work, StringRef cache, StringRef sel
                 !f.getName().starts_with("llvm.")) {
               out << "decl @" << f.getName() << ' ';
               f.getReturnType()->print(out, false);
+              // LLVM IR function names already dropped the Mach-O leading `_`
+              // (v0 Rust symbols start with `_R`, legacy with `_ZN`). Do not
+              // strip `_` again or llvm::demangle fails on every v0 symbol.
               std::string mangled = f.getName().str();
-              if (!mangled.empty() && mangled.front() == '_')
+              if (!mangled.empty() && mangled.front() == '\1')
                 mangled.erase(mangled.begin());
               std::string dem = demangle(mangled);
               std::string leaf =
@@ -642,7 +663,7 @@ Error prepare(StringRef manifest, StringRef work, StringRef cache, StringRef sel
               out << "call " << f->getName() << " |";
               {
                 std::string mangled = f->getName().str();
-                if (!mangled.empty() && mangled.front() == '_')
+                if (!mangled.empty() && mangled.front() == '\1')
                   mangled.erase(mangled.begin());
                 std::string dem = demangle(mangled);
                 out << ' ' << (dem == mangled ? "-" : dem) << " |";
@@ -687,15 +708,24 @@ Error prepare(StringRef manifest, StringRef work, StringRef cache, StringRef sel
             cn.close();
           }
         }
+        // Walk ancestors to find the crate's `src` dir (handles both
+        // `src/main.rs` and `src/bin/foo.rs`).
         SmallString<256> srcdir(srcfile);
         sys::path::remove_filename(srcdir);
-        sys::path::remove_filename(srcdir);
-        sys::path::append(srcdir, "src");
-        std::string cmd = nasc.str().str() + " batch \"" + work.str() +
-                          "\" \"" + srcdir.str().str() + "\"";
-        if (!std::getenv("NASPEED_LAZY_DUMP_PATCH"))
-          cmd += " 2>/dev/null";
-        std::system(cmd.c_str());
+        SmallString<256> cursor(srcdir);
+        while (!cursor.empty() && sys::path::filename(cursor) != "src") {
+          sys::path::remove_filename(cursor);
+        }
+        if (!cursor.empty())
+          srcdir = cursor;
+        SmallVector<StringRef, 4> nascArgs = {nasc, "batch", work, srcdir};
+        std::optional<StringRef> nullRedirect = StringRef("/dev/null");
+        std::optional<StringRef> redirects[3] = {
+            std::nullopt,
+            std::nullopt,
+            std::getenv("NASPEED_LAZY_DUMP_PATCH") ? std::nullopt : nullRedirect,
+        };
+        sys::ExecuteAndWait(nasc, nascArgs, std::nullopt, redirects);
         for (size_t i = 0; i < selected.size(); ++i) {
           std::string llpath =
               path(work, (Twine("impl-") + Twine(i)).str(), ".ll");

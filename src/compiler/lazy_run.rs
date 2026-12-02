@@ -221,7 +221,8 @@ impl RunArtifact {
         // NASPEED_LAZY_APP_CACHE_KEEP=N keeps more; "off" restores the old
         // collect-never behavior.
         let app_cache_keep = match (app_patch.is_some(), std::env::var(APP_CACHE_KEEP)) {
-            (true, Ok(value)) if value != "off" => {
+            (true, Ok(value)) if value == "off" => None,
+            (true, Ok(value)) => {
                 Some(value.parse::<NonZeroUsize>().map_err(|_| {
                     io::Error::other(
                         "NASPEED_LAZY_APP_CACHE_KEEP must be a positive integer or off",
@@ -612,10 +613,10 @@ impl RunArtifact {
                     .chain(self.cgu_files(".rcgu.o"))
                     .flatten()
                 {
-                    fs::remove_file(path)?;
+                    let _ = fs::remove_file(path);
                 }
             }
-            fs::remove_file(self.bitcode_manifest())?;
+            let _ = fs::remove_file(self.bitcode_manifest());
         } else if self.app_image {
             let object = self.app_object();
             if let Some((link, archives, natives)) = self.app_link.take() {
@@ -627,7 +628,7 @@ impl RunArtifact {
                     Err(error) => eprintln!("naspeed app image unavailable; using ORC: {error}"),
                 }
             }
-            fs::remove_file(object)?;
+            let _ = fs::remove_file(object);
         }
         let live_update = if self.app_patch.is_some() {
             Some(self.stage_live_update(executable)?)

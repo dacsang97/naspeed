@@ -25,8 +25,9 @@
 //! Files are read in chunks, never whole: test harnesses are often
 //! hundreds of MB.
 
+use std::collections::HashMap;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
@@ -42,30 +43,72 @@ struct Needle {
     found: bool,
 }
 
-/// Search `files` for each needle (as raw bytes), streaming. An occurrence
-/// is ignored when the bytes there start with one of `profile_dirs` and the
-/// needle is a prefix of it (the occurrence is a path inside the target
-/// dir).
-fn scan(files: &[&Path], needles: &mut [Needle], profile_dirs: &[Vec<u8>]) -> Result<()> {
-    if needles.is_empty() {
-        return Ok(());
+fn escape_regex_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        match b {
+            b'\\' | b'.' | b'+' | b'*' | b'?' | b'(' | b')' | b'|' | b'[' | b']' | b'{'
+            | b'}' | b'^' | b'$' | b'-' => {
+                out.push('\\');
+                out.push(b as char);
+            }
+            0x20..=0x7e => out.push(b as char),
+            _ => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\x{b:02x}");
+            }
+        }
     }
-    let mut alternatives: Vec<&[u8]> = needles.iter().map(|n| n.bytes.as_slice()).collect();
-    alternatives.sort_by_key(|n| std::cmp::Reverse(n.len()));
-    alternatives.dedup();
-    let pattern = alternatives
-        .iter()
-        .map(|n| regex::escape(&String::from_utf8_lossy(n)))
-        .collect::<Vec<_>>()
-        .join("|");
-    let re = regex::bytes::Regex::new(&pattern).context("baked-path pattern")?;
-    let longest = alternatives.first().map_or(0, |n| n.len());
+    out
+}
+
+/// Search `files` for each needle (as raw bytes), streaming, and optionally
+/// compute `(blake3_hex, size)` in the same single pass so the caller does
+/// not have to read 100+ MB binaries/rlibs a second time for CAS ingest.
+/// An occurrence is ignored when the bytes there start with one of
+/// `profile_dirs` and the needle is a prefix of it (the occurrence is a path
+/// inside the target dir).
+fn scan(
+    files: &[&Path],
+    needles: &mut [Needle],
+    profile_dirs: &[Vec<u8>],
+    compute_hashes: bool,
+) -> Result<HashMap<PathBuf, (String, u64)>> {
+    let mut hashes = HashMap::new();
+    if needles.is_empty() && !compute_hashes {
+        return Ok(hashes);
+    }
+    let re = if needles.is_empty() {
+        None
+    } else {
+        let mut alternatives: Vec<&[u8]> = needles.iter().map(|n| n.bytes.as_slice()).collect();
+        alternatives.sort_by_key(|n| std::cmp::Reverse(n.len()));
+        alternatives.dedup();
+        let pattern = alternatives
+            .iter()
+            .map(|n| escape_regex_bytes(n))
+            .collect::<Vec<_>>()
+            .join("|");
+        Some(
+            regex::bytes::RegexBuilder::new(&pattern)
+                .unicode(false)
+                .build()
+                .context("baked-path pattern")?,
+        )
+    };
+    let longest = needles.iter().map(|n| n.bytes.len()).max().unwrap_or(0);
     // Enough of the previous chunk to see a whole needle plus the profile
     // dir after its start.
     let keep = profile_dirs.iter().map(Vec::len).fold(longest, usize::max);
+    let mut all_found = needles.is_empty();
     for file in files {
+        if all_found && !compute_hashes {
+            break;
+        }
         let mut reader =
             std::fs::File::open(file).with_context(|| format!("open {}", file.display()))?;
+        let mut hasher = compute_hashes.then(blake3::Hasher::new);
+        let mut total_size: u64 = 0;
         let mut buf: Vec<u8> = Vec::with_capacity(CHUNK + keep);
         loop {
             let start = buf.len();
@@ -74,40 +117,69 @@ fn scan(files: &[&Path], needles: &mut [Needle], profile_dirs: &[Vec<u8>]) -> Re
                 .read(&mut buf[start..])
                 .with_context(|| format!("read {}", file.display()))?;
             buf.truncate(start + n);
+            if n > 0 {
+                total_size += n as u64;
+                if let Some(h) = hasher.as_mut() {
+                    h.update(&buf[start..start + n]);
+                }
+            }
             let eof = n == 0;
-            // Matches starting at `limit` or later may be cut off; they are
-            // looked at with the next chunk.
-            let limit = if eof {
-                buf.len()
-            } else {
-                buf.len().saturating_sub(keep)
-            };
-            let mut at = 0;
-            while let Some(m) = re.find_at(&buf, at) {
-                if m.start() >= limit {
-                    break;
-                }
-                let here = &buf[m.start()..];
-                let profile = profile_dirs.iter().find(|p| here.starts_with(p));
-                for needle in needles.iter_mut().filter(|n| !n.found) {
-                    if here.starts_with(&needle.bytes)
-                        && !profile.is_some_and(|p| p.starts_with(&needle.bytes))
-                    {
-                        needle.found = true;
+            if !all_found
+                && let Some(re) = &re
+            {
+                // Matches starting at `limit` or later may be cut off; they are
+                // looked at with the next chunk.
+                let limit = if eof {
+                    buf.len()
+                } else {
+                    buf.len().saturating_sub(keep)
+                };
+                let mut at = 0;
+                while let Some(m) = re.find_at(&buf, at) {
+                    if m.start() >= limit {
+                        break;
                     }
+                    let here = &buf[m.start()..];
+                    let profile = profile_dirs.iter().find(|p| here.starts_with(p));
+                    for needle in needles.iter_mut().filter(|n| !n.found) {
+                        if here.starts_with(&needle.bytes)
+                            && !profile.is_some_and(|p| p.starts_with(&needle.bytes))
+                        {
+                            needle.found = true;
+                        }
+                    }
+                    if needles.iter().all(|n| n.found) {
+                        all_found = true;
+                        if !compute_hashes {
+                            return Ok(hashes);
+                        }
+                        break;
+                    }
+                    // Skip past an ignored profile_dir prefix (e.g. ld64 debug
+                    // map paths) instead of advancing by 1 byte.
+                    at = match profile {
+                        Some(p) => m.start() + p.len(),
+                        None => m.start() + 1,
+                    };
                 }
-                if needles.iter().all(|n| n.found) {
-                    return Ok(());
+                if !eof {
+                    buf.drain(..limit);
                 }
-                at = m.start() + 1;
+            } else if !eof {
+                buf.clear();
             }
             if eof {
                 break;
             }
-            buf.drain(..limit);
+        }
+        if let Some(h) = hasher {
+            hashes.insert(
+                (*file).to_path_buf(),
+                (h.finalize().to_hex().to_string(), total_size),
+            );
         }
     }
-    Ok(())
+    Ok(hashes)
 }
 
 /// A path as given and canonicalized (an output may hold either).
@@ -142,27 +214,59 @@ pub fn key_baked_paths(
     env: &Env,
     scope: &BakedScope,
 ) -> Result<()> {
+    key_baked_paths_inner(env_deps, outputs, env, scope, false).map(|_| ())
+}
+
+/// Like `key_baked_paths`, also returning `(blake3_hex, size)` for each file
+/// in `outputs` computed in the same streaming pass.
+pub fn key_baked_paths_with_hashes(
+    env_deps: &mut Vec<String>,
+    outputs: &[&Path],
+    env: &Env,
+    scope: &BakedScope,
+) -> Result<HashMap<PathBuf, (String, u64)>> {
+    key_baked_paths_inner(env_deps, outputs, env, scope, true)
+}
+
+fn key_baked_paths_inner(
+    env_deps: &mut Vec<String>,
+    outputs: &[&Path],
+    env: &Env,
+    scope: &BakedScope,
+    compute_hashes: bool,
+) -> Result<HashMap<PathBuf, (String, u64)>> {
     let mut needles = Vec::new();
     let mut owners: Vec<Option<usize>> = Vec::new();
     for (i, dep) in env_deps.iter().enumerate() {
         if dep.contains(':') {
             continue;
         }
-        let Some(value) = env.get(dep.as_str()) else {
+        let lookup = if cfg!(windows) {
+            dep.to_uppercase()
+        } else {
+            dep.clone()
+        };
+        let Some(value) = env.get(lookup.as_str()) else {
             continue;
         };
         if value.is_empty() || scope.ph.encode(value) == *value {
             continue;
         }
-        needles.push(Needle {
-            bytes: value.as_bytes().to_vec(),
-            found: false,
-        });
-        owners.push(Some(i));
+        for form in forms(Path::new(value)) {
+            let bytes = form.as_os_str().as_encoded_bytes();
+            if bytes.is_empty() {
+                continue;
+            }
+            needles.push(Needle {
+                bytes: bytes.to_vec(),
+                found: false,
+            });
+            owners.push(Some(i));
+        }
     }
     for form in scope.checkout.map(forms).iter().flatten() {
         let text = form.to_string_lossy();
-        let text = text.trim_end_matches('/');
+        let text = text.trim_end_matches(['/', '\\']);
         if text.is_empty() {
             continue;
         }
@@ -176,19 +280,24 @@ pub fn key_baked_paths(
         .iter()
         .map(|p| {
             p.to_string_lossy()
-                .trim_end_matches('/')
+                .trim_end_matches(['/', '\\'])
                 .as_bytes()
                 .to_vec()
         })
         .collect();
-    scan(outputs, &mut needles, &profile_dirs)?;
+    let hashes = scan(outputs, &mut needles, &profile_dirs, compute_hashes)?;
     let mut checkout_found = false;
+    let mut promoted: Vec<bool> = vec![false; env_deps.len()];
     for (needle, owner) in needles.iter().zip(&owners) {
         if !needle.found {
             continue;
         }
         match owner {
-            Some(i) => env_deps[*i] = format!("{PATH_ENV_DEP}{}", env_deps[*i]),
+            Some(i) if !promoted[*i] => {
+                promoted[*i] = true;
+                env_deps[*i] = format!("{PATH_ENV_DEP}{}", env_deps[*i]);
+            }
+            Some(_) => {}
             None => checkout_found = true,
         }
     }
@@ -198,7 +307,7 @@ pub fn key_baked_paths(
             scope.ph.encode(&root.to_string_lossy())
         ));
     }
-    Ok(())
+    Ok(hashes)
 }
 
 #[cfg(test)]

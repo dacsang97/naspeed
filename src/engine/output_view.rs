@@ -288,7 +288,21 @@ pub fn materialize(
 
     let ns = worktree.join(NS_DIR);
     std::fs::create_dir_all(&ns).with_context(|| format!("create {}", ns.display()))?;
-    store.write_file(&ns.join("view.json"), &serde_json::to_vec(&manifest)?)?;
+    // Write `.ns/view.json` via a sibling temp file in `ns` rather than
+    // `store.tmp_dir()` so cross-volume worktrees never fail with EXDEV.
+    {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = ns.join(format!(".view.json.tmp.{}.{seq}", std::process::id()));
+        let bytes = serde_json::to_vec(&manifest)?;
+        if let Err(e) = std::fs::write(&tmp, &bytes) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        std::fs::rename(&tmp, ns.join("view.json")).inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })?;
+    }
 
     if backend == Backend::DirectPath {
         let mut map = String::new();
@@ -302,6 +316,8 @@ pub fn materialize(
         // paths.map is local tool config — it carries absolute canonical
         // paths, which the shared view.json deliberately does not.
         std::fs::write(ns.join(PATHS_MAP), map)?;
+    } else {
+        let _ = std::fs::remove_file(ns.join(PATHS_MAP));
     }
 
     // Store-side bookkeeping: findable by status and by orphan recovery.

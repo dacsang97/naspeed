@@ -83,11 +83,30 @@ pub fn run_permitted(program: &Path, args: &[OsString], permit: Option<&RustcPer
     }
 }
 
+/// True for lightweight rustc probes (`rustc -vV`, `--print=cfg`,
+/// `--print=file-names`, `-V`, `--version`) that never compile a crate and
+/// should not contend on slots, memory admission, or SQLite.
+fn is_probe_call(args: &[OsString]) -> bool {
+    let mut has_probe_flag = false;
+    let mut has_emit = false;
+    for arg in args {
+        let Some(s) = arg.to_str() else { continue };
+        if s == "--emit" || s.starts_with("--emit=") {
+            has_emit = true;
+        } else if matches!(s, "-vV" | "-V" | "--version" | "--print")
+            || s.starts_with("--print=")
+        {
+            has_probe_flag = true;
+        }
+    }
+    has_probe_flag && !has_emit
+}
+
 pub fn run(argv: &[OsString]) -> i32 {
     let settings = Settings::load();
     let program = Path::new(&argv[0]);
     let args = &argv[1..];
-    if settings.disabled {
+    if settings.disabled || is_probe_call(args) {
         return passthrough(program, args);
     }
     match execute::run(&settings, program, args) {

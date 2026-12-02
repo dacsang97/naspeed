@@ -52,28 +52,19 @@ pub fn try_acquire(dir: &Path, slots: usize) -> TryAcquire {
 /// unusable, in which case rustc runs unthrottled rather than failing.
 pub fn acquire(dir: &Path, slots: usize) -> Option<Slot> {
     let slots = slots.max(1);
-    let start = std::process::id() as usize % slots;
-    // Poll every slot non-blocking first, then block on one picked by pid.
-    // Polling again after a short sleep spreads waiters over freed slots
-    // instead of queueing them all behind one.
-    let mut delay = Duration::from_millis(20);
-    for round in 0.. {
+    // Keep polling across every slot with a bounded backoff instead of
+    // blocking on one fixed slot (which stalls behind a slow link even while
+    // other slots are free).
+    let mut delay = Duration::from_millis(15);
+    loop {
         match try_acquire(dir, slots) {
             TryAcquire::Got(slot) => return Some(slot),
             TryAcquire::AllBusy => {}
             TryAcquire::Unusable => return None,
         }
-        if round >= 50 {
-            let lock = key_lock::lock(&slot_path(dir, start), Mode::Exclusive).ok()?;
-            return Some(Slot {
-                index: start,
-                _lock: lock,
-            });
-        }
         std::thread::sleep(delay);
-        delay = (delay * 2).min(Duration::from_millis(250));
+        delay = (delay * 2).min(Duration::from_millis(150));
     }
-    None
 }
 
 /// Number of slots currently held by some process.

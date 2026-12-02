@@ -22,7 +22,7 @@ use super::key_inputs::{self, KeyField};
 use super::link_inputs::{self, LINK_DEP, LINKER_ENV, LinkerQuery};
 use super::rustc_args::RustcInvocation;
 use super::toolchain_fingerprint::Toolchain;
-use crate::store::content_hash::{hash_dir, hash_dir_normalized, hash_file};
+use crate::store::content_hash::{dir_stat_signature, hash_dir, hash_dir_normalized, hash_file};
 use crate::store::path_placeholders::{PROFILE_TOKEN, Placeholders};
 
 /// Bump whenever the inputs or their encoding change.
@@ -49,6 +49,16 @@ const DROPPED_CARGO_ENV: &[&str] = &[
     // Cargo never passes -C incremental to registry crates.
     "CARGO_INCREMENTAL",
     "CARGO_BUILD_INCREMENTAL",
+    // Set when building a workspace member directly (`cargo build`), unset when
+    // building it as a dependency (`cargo build -p bin`). If a crate reads it
+    // via `option_env!`, rustc reports it in `# env-dep:` for tier 2.
+    "CARGO_PRIMARY_PACKAGE",
+    // Cargo driver/logging/wrapper knobs that never affect rustc output.
+    "CARGO_LOG",
+    "CARGO_CACHE_RUSTC_INFO",
+    "CARGO_BUILD_PIPELINING",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
     // `<target dir>/tmp`, set for integration tests and benches only. It
     // reaches the output only through `env!`, which rustc reports as an
     // env-dep (keyed in tier 2, by raw value when the binary holds it).
@@ -60,6 +70,8 @@ const DROPPED_CARGO_ENV_PREFIXES: &[&str] = &[
     "CARGO_HTTP_",
     "CARGO_NET_",
     "CARGO_TERM_",
+    // Profile settings are already reflected in the rustc CLI flags.
+    "CARGO_PROFILE_",
 ];
 
 /// Variables outside `CARGO_*` that change object files but do not appear
@@ -157,14 +169,51 @@ impl Contents for FsContents<'_> {
     }
 
     fn dir(&self, path: &Path) -> Result<String> {
+        let memo_stamp = if let Some(memo_dir) = self.memo_dir
+            && let Ok(Some(sig)) = dir_stat_signature(path, &[])
+        {
+            let mut key_h = blake3::Hasher::new();
+            key_h.update(b"dir-memo-v1\0");
+            key_h.update(path.as_os_str().as_encoded_bytes());
+            key_h.update(b"\0");
+            if let Some(ph) = self.placeholders {
+                key_h.update(ph.encode(&path.to_string_lossy()).as_bytes());
+            }
+            let memo_file = memo_dir.join("dirs").join(key_h.finalize().to_hex().as_str());
+            if let Ok(text) = std::fs::read_to_string(&memo_file)
+                && let Some((stamp, hash)) = text.split_once(' ')
+                && stamp == sig
+            {
+                return Ok(hash.trim().to_owned());
+            }
+            Some((memo_file, sig))
+        } else {
+            None
+        };
         let hash = match self.placeholders {
             Some(ph) => hash_dir_normalized(path, &|text| ph.encode(text)),
             None => hash_dir(path, &[]),
         };
-        Ok(hash
+        let hash = hash
             .with_context(|| format!("hash {}", path.display()))?
             .to_hex()
-            .to_string())
+            .to_string();
+        if let Some((memo_file, sig)) = memo_stamp
+            && let Some(parent) = memo_file.parent()
+        {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _ = std::fs::create_dir_all(parent);
+            let tmp = parent.join(format!(".tmp.{}.{seq}", std::process::id()));
+            if std::fs::write(&tmp, format!("{sig} {hash}")).is_ok() {
+                if std::fs::rename(&tmp, &memo_file).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+        Ok(hash)
     }
 
     fn file(&self, path: &Path) -> Result<String> {
@@ -232,6 +281,7 @@ impl KeyHasher {
 pub struct TracedHasher {
     hasher: KeyHasher,
     fields: Vec<KeyField>,
+    trace: bool,
 }
 
 impl Default for TracedHasher {
@@ -239,14 +289,27 @@ impl Default for TracedHasher {
         TracedHasher {
             hasher: KeyHasher(blake3::Hasher::new()),
             fields: Vec::new(),
+            trace: true,
         }
     }
 }
 
 impl TracedHasher {
+    /// A `TracedHasher` that skips recording fields (zero per-field
+    /// allocations and zero extra hashes on cache hits).
+    pub fn untraced() -> Self {
+        TracedHasher {
+            hasher: KeyHasher(blake3::Hasher::new()),
+            fields: Vec::new(),
+            trace: false,
+        }
+    }
+
     pub fn field(&mut self, label: &str, value: &str) {
         self.hasher.field(label, value);
-        key_inputs::record(&mut self.fields, label, value);
+        if self.trace {
+            key_inputs::record(&mut self.fields, label, value);
+        }
     }
 
     /// Hashed like `field`, but not recorded (e.g. the tier-1 key inside
@@ -273,13 +336,25 @@ fn keep_extra_env(name: &str) -> bool {
 }
 
 pub fn tier1(ctx: &KeyContext, contents: &dyn Contents) -> Result<String> {
-    tier1_traced(ctx, contents).map(|(key, _)| key)
+    tier1_inner(ctx, contents, false).map(|(key, _)| key)
 }
 
 /// `tier1` plus the recorded fields it hashed.
 pub fn tier1_traced(ctx: &KeyContext, contents: &dyn Contents) -> Result<(String, Vec<KeyField>)> {
+    tier1_inner(ctx, contents, true)
+}
+
+fn tier1_inner(
+    ctx: &KeyContext,
+    contents: &dyn Contents,
+    trace: bool,
+) -> Result<(String, Vec<KeyField>)> {
     let ph = ctx.placeholders;
-    let mut h = TracedHasher::default();
+    let mut h = if trace {
+        TracedHasher::default()
+    } else {
+        TracedHasher::untraced()
+    };
     h.field("version", KEY_VERSION);
     h.field("rustc", &ctx.toolchain.version_verbose);
     // Content identity, not the install path: keys match across home dirs.
@@ -507,7 +582,7 @@ pub const BAKED_PATH_DEP: &str = "baked-path:";
 /// is unchanged the compile is unchanged; any edit that pulls in a new
 /// file (`mod x;`, `include!`) changes a listed file and misses.
 pub fn tier2(tier1: &str, deps: &[String], env: &Env, ph: &Placeholders, cwd: &Path) -> String {
-    tier2_traced(tier1, deps, env, ph, cwd).0
+    tier2_inner(tier1, deps, env, ph, cwd, false).0
 }
 
 /// `tier2` plus the recorded fields it hashed (the tier-1 key itself is
@@ -519,17 +594,39 @@ pub fn tier2_traced(
     ph: &Placeholders,
     cwd: &Path,
 ) -> (String, Vec<KeyField>) {
+    tier2_inner(tier1, deps, env, ph, cwd, true)
+}
+
+fn tier2_inner(
+    tier1: &str,
+    deps: &[String],
+    env: &Env,
+    ph: &Placeholders,
+    cwd: &Path,
+    trace: bool,
+) -> (String, Vec<KeyField>) {
     let mut deps: Vec<&String> = deps.iter().collect();
     deps.sort();
     deps.dedup();
-    let mut h = TracedHasher::default();
+    let mut h = if trace {
+        TracedHasher::default()
+    } else {
+        TracedHasher::untraced()
+    };
     h.hash_only("version", KEY_VERSION);
     h.hash_only("tier1", tier1);
     for dep in deps {
         if let Some(path) = dep.strip_prefix(FILE_DEP) {
-            let content = hash_file(&cwd.join(ph.decode(path)))
-                .map(|x| x.to_hex().to_string())
-                .unwrap_or_else(|_| "\0missing".into());
+            let full = cwd.join(ph.decode(path));
+            let content = match std::fs::metadata(&full) {
+                Ok(m) if m.is_dir() => hash_dir(&full, &[".git", "target"])
+                    .map(|x| x.to_hex().to_string())
+                    .unwrap_or_else(|_| "\0missing".into()),
+                Ok(_) => hash_file(&full)
+                    .map(|x| x.to_hex().to_string())
+                    .unwrap_or_else(|_| "\0missing".into()),
+                Err(_) => "\0missing".into(),
+            };
             h.field(dep, &content);
             continue;
         }
@@ -542,7 +639,12 @@ pub fn tier2_traced(
             continue;
         }
         if let Some(name) = dep.strip_prefix(PATH_ENV_DEP) {
-            match env.get(name) {
+            let lookup = if cfg!(windows) {
+                name.to_uppercase()
+            } else {
+                name.to_owned()
+            };
+            match env.get(lookup.as_str()) {
                 Some(value) => h.field(dep, value),
                 None => h.field(&format!("env-dep-unset:{name}"), ""),
             }

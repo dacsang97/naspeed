@@ -69,15 +69,37 @@ pub fn run(
     dry_run: bool,
     grace: Duration,
 ) -> Result<LruReport> {
+    let mut conn = usage_log::open_index(&store.root)?;
+    usage_log::merge(&store.root, &mut conn)?;
+    run_with_conn(store, &mut conn, cap_bytes, max_age, dry_run, grace)
+}
+
+pub fn run_with_conn(
+    store: &Store,
+    conn: &mut rusqlite::Connection,
+    cap_bytes: u64,
+    max_age: Option<Duration>,
+    dry_run: bool,
+    grace: Duration,
+) -> Result<LruReport> {
     let stale_before =
         max_age.map(|age| crate::store::now_secs().saturating_sub(age.as_secs()) as i64);
     let mut report = LruReport::default();
-    let mut conn = usage_log::open_index(&store.root)?;
-    usage_log::merge(&store.root, &mut conn)?;
+
+    // Load all known last_used timestamps in one query instead of N SELECTs.
+    let mut indexed_last_used: HashMap<String, i64> = HashMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT key, last_used FROM entries")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in rows.flatten() {
+            indexed_last_used.insert(row.0, row.1);
+        }
+    }
 
     let mut entry_files = Vec::new();
     walk_files(&store.entries_dir(), &mut entry_files);
     let mut entries: Vec<(Entry, PathBuf, i64)> = Vec::new();
+    let mut to_insert: Vec<(String, String, i64, i64, i64)> = Vec::new();
     for path in entry_files {
         let Some(entry) = std::fs::read(&path)
             .ok()
@@ -89,32 +111,46 @@ pub fn run(
             }
             continue;
         };
-        let last_used: i64 = conn
-            .query_row(
-                "SELECT last_used FROM entries WHERE key = ?1",
-                params![entry.key],
-                |r| r.get(0),
-            )
-            // Not indexed yet (fetched, pushed or imported): the entry
-            // file's mtime is when it arrived here, `created` is when some
-            // machine first built it.
-            .unwrap_or_else(|_| {
+        let last_used: i64 = match indexed_last_used.get(&entry.key) {
+            Some(&ts) => ts,
+            None => {
+                // Not indexed yet (fetched, pushed or imported): the entry
+                // file's mtime is when it arrived here, `created` is when some
+                // machine first built it.
                 let arrived = std::fs::metadata(&path)
                     .and_then(|m| m.modified())
                     .ok()
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map_or(0, |d| d.as_secs());
-                entry.created.max(arrived) as i64
-            });
-        conn.execute(
-            "INSERT OR IGNORE INTO entries (key, crate_name, size, created, last_used) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![entry.key, entry.crate_name, entry.size() as i64, entry.created as i64, last_used],
-        )?;
+                let ts = entry.created.max(arrived) as i64;
+                to_insert.push((
+                    entry.key.clone(),
+                    entry.crate_name.clone(),
+                    entry.size() as i64,
+                    entry.created as i64,
+                    ts,
+                ));
+                ts
+            }
+        };
         entries.push((entry, path, last_used));
+    }
+    if !to_insert.is_empty() && !dry_run {
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO entries (key, crate_name, size, created, last_used)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (key, crate_name, size, created, last_used) in &to_insert {
+                stmt.execute(params![key, crate_name, size, created, last_used])?;
+            }
+        }
+        tx.commit()?;
     }
     report.entries_before = entries.len();
 
-    // Object sizes and reference counts.
+    // Object sizes and reference counts (shared across entries and actions).
     let mut object_files = Vec::new();
     walk_files(&store.objects_dir(), &mut object_files);
     let mut sizes: HashMap<String, (PathBuf, u64)> = HashMap::new();
@@ -126,16 +162,16 @@ pub fn run(
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         sizes.insert(name, (path, size));
     }
-    let mut refs: HashMap<&str, usize> = HashMap::new();
+    let mut refs: HashMap<String, usize> = HashMap::new();
     for (entry, _, _) in &entries {
         for o in &entry.outputs {
-            *refs.entry(o.object.as_str()).or_default() += 1;
+            *refs.entry(o.object.clone()).or_default() += 1;
         }
     }
     let mut total: u64 = sizes.values().map(|(_, s)| s).sum();
 
     // `naspeed explain` records count toward the cap. Each lives as long as
-    // its entry; a unit pointer as long as the record it names.
+    // its entry or action; a unit pointer as long as the record it names.
     let key_dir = crate::wrapper::key_inputs::dir(store);
     let units_dir = key_dir.join("units");
     let mut key_files = Vec::new();
@@ -143,27 +179,40 @@ pub fn run(
     let mut records: HashMap<String, (PathBuf, u64)> = HashMap::new();
     let mut unit_pointers = Vec::new();
     for path in key_files {
-        total += std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        total += size;
         if path.starts_with(&units_dir) {
             unit_pointers.push(path);
         } else if let Some(key) = path.file_stem().map(|k| k.to_string_lossy().into_owned()) {
-            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             records.insert(key, (path, size));
         }
     }
     report.bytes_before = total;
 
-    // ---- Mark phase: action records, their trees, and active leases ----
-    // A lease marks its key's record and everything it references; a
-    // record merely on disk keeps its own tree and objects live. Records
-    // age out by `max_age` only: cap pressure applies to entries, since
-    // freeing record objects needs the grace window anyway.
-    let live_keys: HashSet<String> = crate::store::lease::active_keys(store, grace);
-    let mut live_objects: HashSet<String> = crate::store::lease::active_guards(store, grace)
-        .into_iter()
-        .collect();
+    // ---- Mark phase: active leases and action records ----
+    // Walk `leases/` once to gather both active keys and guarded objects.
+    let active_leases = crate::store::lease::active(store, grace);
+    let mut live_keys: HashSet<String> = HashSet::with_capacity(active_leases.len());
+    let mut pinned_objects: HashSet<String> = HashSet::new();
+    for (k, _, info) in active_leases {
+        live_keys.insert(k);
+        if let Some(info) = info {
+            pinned_objects.extend(info.guards);
+        }
+    }
+
+    struct ActionItem {
+        key: String,
+        path: PathBuf,
+        last_used: i64,
+        objects: Vec<String>,
+        tree_digest: String,
+    }
     let mut live_trees: HashSet<String> = HashSet::new();
+    let mut tree_refs: HashMap<String, usize> = HashMap::new();
     let mut dead_action_files = Vec::new();
+    let mut live_actions: Vec<ActionItem> = Vec::new();
+    let mut leased_action_keys: HashSet<String> = HashSet::new();
     let mut action_files = Vec::new();
     walk_files(&store.actions_dir(), &mut action_files);
     for path in action_files {
@@ -205,59 +254,136 @@ pub fn run(
             }
             None => (Vec::new(), false, String::new()),
         };
-        // A record keeps its references live while it survives; a leased
-        // key survives regardless of `max_age`.
         let too_old = stale_before.is_some_and(|t| last_used < t);
         let broken = !tree_ok;
-        if leased || (!too_old && !(broken && older_than(&path, grace))) {
+        if leased {
             if !tree_digest.is_empty() {
                 live_trees.insert(tree_digest);
             }
-            live_objects.extend(objects);
-        } else {
+            pinned_objects.extend(objects);
+            leased_action_keys.insert(key);
+        } else if too_old || (broken && older_than(&path, grace)) {
             dead_action_files.push(path);
+        } else {
+            if !tree_digest.is_empty() {
+                *tree_refs.entry(tree_digest.clone()).or_default() += 1;
+            }
+            for obj in &objects {
+                *refs.entry(obj.clone()).or_default() += 1;
+            }
+            live_actions.push(ActionItem {
+                key,
+                path,
+                last_used,
+                objects,
+                tree_digest,
+            });
         }
     }
-    report.actions_removed = dead_action_files.len();
 
-    // Evict LRU entries until referenced + pending objects fit the cap.
-    let mut order: Vec<usize> = (0..entries.len()).collect();
-    order.sort_by_key(|&i| entries[i].2);
+    // Unified LRU eviction over legacy entries and unleased action records so
+    // `store_cap_gb` is strictly enforced even with `rust_action_cache = true`.
+    enum LruKind {
+        Entry(usize),
+        Action(usize),
+    }
+    let mut order: Vec<(i64, LruKind)> = Vec::with_capacity(entries.len() + live_actions.len());
+    for (i, (_, _, last_used)) in entries.iter().enumerate() {
+        order.push((*last_used, LruKind::Entry(i)));
+    }
+    for (i, a) in live_actions.iter().enumerate() {
+        order.push((a.last_used, LruKind::Action(i)));
+    }
+    order.sort_by_key(|(last_used, _)| *last_used);
+
     let mut removed_objects: HashSet<String> = HashSet::new();
     let mut evicted = Vec::new();
-    for i in order {
-        let (entry, path, last_used) = &entries[i];
-        let too_old = stale_before.is_some_and(|t| *last_used < t);
+    let mut evicted_action_indices: HashSet<usize> = HashSet::new();
+    for (last_used, kind) in order {
+        let too_old = stale_before.is_some_and(|t| last_used < t);
         if total <= cap_bytes && !too_old {
             // Sorted by last use: nothing after this is older either.
             break;
         }
-        if let Some((_, size)) = records.get(&entry.key) {
-            total = total.saturating_sub(*size);
-            report.bytes_freed += size;
-        }
-        for o in &entry.outputs {
-            let count = refs.entry(o.object.as_str()).or_default();
-            *count = count.saturating_sub(1);
-            if *count == 0
-                && !live_objects.contains(&o.object)
-                && removed_objects.insert(o.object.clone())
-                && let Some((_, size)) = sizes.get(&o.object)
-            {
-                total = total.saturating_sub(*size);
-                report.bytes_freed += size;
+        match kind {
+            LruKind::Entry(i) => {
+                let (entry, path, _) = &entries[i];
+                if let Some((_, size)) = records.get(&entry.key) {
+                    total = total.saturating_sub(*size);
+                    report.bytes_freed += size;
+                }
+                for o in &entry.outputs {
+                    let count = refs.entry(o.object.clone()).or_default();
+                    *count = count.saturating_sub(1);
+                    if *count == 0
+                        && !pinned_objects.contains(&o.object)
+                        && removed_objects.insert(o.object.clone())
+                        && let Some((_, size)) = sizes.get(&o.object)
+                    {
+                        total = total.saturating_sub(*size);
+                        report.bytes_freed += size;
+                    }
+                }
+                evicted.push((entry.key.clone(), path.clone()));
+            }
+            LruKind::Action(i) => {
+                let action = &live_actions[i];
+                if let Some((_, size)) = records.get(&action.key) {
+                    total = total.saturating_sub(*size);
+                    report.bytes_freed += size;
+                }
+                if !action.tree_digest.is_empty()
+                    && let Some(c) = tree_refs.get_mut(&action.tree_digest)
+                {
+                    *c = c.saturating_sub(1);
+                }
+                for obj in &action.objects {
+                    let count = refs.entry(obj.clone()).or_default();
+                    *count = count.saturating_sub(1);
+                    if *count == 0
+                        && !pinned_objects.contains(obj)
+                        && removed_objects.insert(obj.clone())
+                        && let Some((_, size)) = sizes.get(obj)
+                    {
+                        total = total.saturating_sub(*size);
+                        report.bytes_freed += size;
+                    }
+                }
+                evicted_action_indices.insert(i);
+                dead_action_files.push(action.path.clone());
             }
         }
-        evicted.push((entry.key.clone(), path.clone()));
     }
+    for (tree, count) in tree_refs {
+        if count > 0 {
+            live_trees.insert(tree);
+        }
+    }
+    report.actions_removed = dead_action_files.len();
     report.entries_removed = evicted.len();
 
-    let evicted_keys: HashSet<&str> = evicted.iter().map(|(k, _)| k.as_str()).collect();
-    let live_entry_keys: HashSet<&str> = entries
+    let evicted_keys: HashSet<&str> = evicted
+        .iter()
+        .map(|(k, _)| k.as_str())
+        .chain(
+            evicted_action_indices
+                .iter()
+                .map(|&i| live_actions[i].key.as_str()),
+        )
+        .collect();
+    let mut live_entry_keys: HashSet<&str> = entries
         .iter()
         .map(|(e, _, _)| e.key.as_str())
         .filter(|k| !evicted_keys.contains(k))
         .collect();
+    for k in &leased_action_keys {
+        live_entry_keys.insert(k.as_str());
+    }
+    for (i, a) in live_actions.iter().enumerate() {
+        if !evicted_action_indices.contains(&i) {
+            live_entry_keys.insert(a.key.as_str());
+        }
+    }
     let mut dead_records = Vec::new();
     let mut live_records: HashSet<&str> = HashSet::new();
     for (key, (path, size)) in &records {
@@ -284,7 +410,7 @@ pub fn run(
 
     // Unreferenced objects past the grace period (e.g. left by a crash).
     for (name, (path, size)) in &sizes {
-        if live_objects.contains(name.as_str()) {
+        if pinned_objects.contains(name.as_str()) {
             continue;
         }
         if refs.get(name.as_str()).copied().unwrap_or(0) == 0
@@ -347,9 +473,16 @@ pub fn run(
     for path in dead_action_files.iter().chain(stale_trees.iter()) {
         let _ = crate::platform::remove_file(path);
     }
-    for (key, path) in &evicted {
-        let _ = crate::platform::remove_file(path);
-        conn.execute("DELETE FROM entries WHERE key = ?1", params![key])?;
+    if !evicted.is_empty() {
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("DELETE FROM entries WHERE key = ?1")?;
+            for (key, path) in &evicted {
+                let _ = crate::platform::remove_file(path);
+                stmt.execute(params![key])?;
+            }
+        }
+        tx.commit()?;
     }
     for name in &removed_objects {
         if let Some((path, _)) = sizes.get(name) {
@@ -358,6 +491,18 @@ pub fn run(
     }
     for path in stale_tmp.into_iter().chain(test_results) {
         let _ = crate::platform::remove_file(path);
+    }
+    // Prune expired memo files (`memo/linker-probes`, `memo/host-tools`,
+    // `memo/dirs`, etc.) so they don't accumulate forever.
+    let memo_age = max_age
+        .unwrap_or(Duration::from_secs(7 * 86_400))
+        .max(grace);
+    let mut memo_files = Vec::new();
+    walk_files(&store.memo_dir(), &mut memo_files);
+    for path in memo_files {
+        if older_than(&path, memo_age) {
+            let _ = crate::platform::remove_file(path);
+        }
     }
     // No wrapper holds a key lock while we hold the exclusive store lock,
     // so lock files can go without breaking mutual exclusion.
@@ -369,7 +514,7 @@ pub fn run(
     // Manifests whose tier-1 key has no entry left.
     let live_tier1: HashSet<&str> = entries
         .iter()
-        .filter(|(e, _, _)| !evicted.iter().any(|(k, _)| k == &e.key))
+        .filter(|(e, _, _)| !evicted_keys.contains(e.key.as_str()))
         .map(|(e, _, _)| e.tier1.as_str())
         .collect();
     let mut manifests = Vec::new();
@@ -478,5 +623,48 @@ mod tests {
         let mut left = Vec::new();
         walk_files(&key_inputs::dir(&store), &mut left);
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn actions_are_evicted_under_store_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), CowMode::Auto).unwrap();
+        let blob = dir.path().join("big.rlib");
+        std::fs::write(&blob, vec![7u8; 4096]).unwrap();
+        let (digest, size) = store.ingest_object(&blob).unwrap();
+        let entries = vec![crate::store::tree::TreeEntry {
+            path: "libfoo.rlib".into(),
+            kind: crate::store::tree::EntryKind::File,
+            digest: digest.clone(),
+            size,
+            mode: 0o644,
+            target: String::new(),
+        }];
+        let tree_digest = crate::store::tree::write_tree(&store, entries).unwrap();
+        let action_key = "1".repeat(64);
+        let result = crate::engine::action_result::ActionResult {
+            version: crate::engine::action_result::ACTION_RESULT_VERSION,
+            action_key: action_key.clone(),
+            exit_status: 0,
+            stdout: None,
+            stderr: None,
+            output_tree: tree_digest,
+            duration_ms: 10,
+            resources: Default::default(),
+            provenance: crate::engine::action_result::Provenance {
+                producer: "local".into(),
+                trust: "trusted".into(),
+                origin: String::new(),
+            },
+            created: crate::store::now_secs(),
+        };
+        crate::store::action_cache::store_result(&store, &action_key, &result).unwrap();
+
+        // Cap = 0 must evict the unleased action and reclaim its object.
+        let r = run(&store, 0, None, false, GRACE).unwrap();
+        assert_eq!(r.actions_removed, 1);
+        assert_eq!(r.objects_removed, 1);
+        assert!(!store.action_path(&action_key).exists());
+        assert!(!store.object_path(&digest).exists());
     }
 }

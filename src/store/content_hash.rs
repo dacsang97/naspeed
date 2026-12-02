@@ -30,15 +30,93 @@ pub fn hash_dir_normalized(
 ) -> io::Result<blake3::Hash> {
     let mut hasher = blake3::Hasher::new();
     let file_hash = |p: &Path| -> io::Result<blake3::Hash> {
-        if std::fs::metadata(p)?.len() <= TEXT_LIMIT
-            && let Ok(text) = std::fs::read_to_string(p)
-        {
-            return Ok(blake3::hash(encode(&text).as_bytes()));
+        let len = std::fs::metadata(p)?.len();
+        if len <= TEXT_LIMIT {
+            let bytes = std::fs::read(p)?;
+            return if let Ok(text) = std::str::from_utf8(&bytes) {
+                Ok(blake3::hash(encode(text).as_bytes()))
+            } else {
+                Ok(blake3::hash(&bytes))
+            };
         }
         hash_file(p)
     };
     hash_dir_into(root, root, &[], &mut hasher, &file_hash)?;
     Ok(hasher.finalize())
+}
+
+/// Fast metadata-only signature of a directory tree (sorted relative paths,
+/// file sizes, mtimes, inodes, and symlink targets). Returns `None` if any
+/// file's mtime falls within the 2-second racy window so callers avoid
+/// memoizing mid-write trees.
+pub fn dir_stat_signature(root: &Path, skip: &[&str]) -> io::Result<Option<String>> {
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(2))
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    let mut hasher = blake3::Hasher::new();
+    if !stat_dir_into(root, root, skip, cutoff, &mut hasher)? {
+        return Ok(None);
+    }
+    Ok(Some(hasher.finalize().to_hex().to_string()))
+}
+
+fn stat_dir_into(
+    root: &Path,
+    dir: &Path,
+    skip: &[&str],
+    cutoff: std::time::SystemTime,
+    hasher: &mut blake3::Hasher,
+) -> io::Result<bool> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<_, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|n| skip.contains(&n)) {
+            continue;
+        }
+        let path = entry.path();
+        let rel = path.strip_prefix(root).unwrap_or(&path);
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            hasher.update(b"D\0");
+            hasher.update(rel.as_os_str().as_encoded_bytes());
+            hasher.update(b"\0");
+            if !stat_dir_into(root, &path, skip, cutoff, hasher)? {
+                return Ok(false);
+            }
+        } else if file_type.is_symlink() {
+            hasher.update(b"L\0");
+            hasher.update(rel.as_os_str().as_encoded_bytes());
+            hasher.update(b"\0");
+            hasher.update(std::fs::read_link(&path)?.as_os_str().as_encoded_bytes());
+            hasher.update(b"\0");
+        } else if file_type.is_file() {
+            let meta = entry.metadata()?;
+            let modified = meta.modified()?;
+            if modified >= cutoff {
+                return Ok(false);
+            }
+            let mtime_ns = modified
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            hasher.update(b"F\0");
+            hasher.update(rel.as_os_str().as_encoded_bytes());
+            hasher.update(b"\0");
+            hasher.update(&meta.len().to_le_bytes());
+            hasher.update(&mtime_ns.to_le_bytes());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                hasher.update(&meta.ino().to_le_bytes());
+                hasher.update(&meta.ctime().to_le_bytes());
+                hasher.update(&meta.ctime_nsec().to_le_bytes());
+            }
+        } else {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn hash_dir_into(
@@ -69,7 +147,7 @@ fn hash_dir_into(
             hasher.update(b"\0");
             hasher.update(std::fs::read_link(&path)?.as_os_str().as_encoded_bytes());
             hasher.update(b"\0");
-        } else {
+        } else if file_type.is_file() {
             hasher.update(b"F\0");
             hasher.update(rel.as_os_str().as_encoded_bytes());
             hasher.update(b"\0");

@@ -205,6 +205,8 @@ struct Run<'a> {
     real: &'a Path,
     env: Env,
     manifest_dir: PathBuf,
+    source_root: PathBuf,
+    profile_dir: PathBuf,
     out_dir: PathBuf,
     store: Store,
     placeholders: Placeholders,
@@ -215,6 +217,79 @@ struct Run<'a> {
     unit: String,
     cow_mode: crate::config::CowMode,
     min_free_disk_pct: f64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct HostToolsMemo {
+    created: u64,
+    xcode_link_mtime: u128,
+    cc_version: String,
+    tools: Vec<(String, String)>,
+}
+
+const HOST_TOOLS_MEMO_SECS: u64 = 3600;
+
+fn xcode_select_mtime() -> u128 {
+    #[cfg(target_os = "macos")]
+    {
+        std::fs::symlink_metadata("/var/db/xcode_select_link")
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0
+    }
+}
+
+fn host_tools_memoised(env: &Env, memo_dir: &Path) -> (String, Vec<(String, String)>) {
+    let mut key_h = blake3::Hasher::new();
+    key_h.update(b"host-tools-v1\0");
+    for var in ["CC", "PATH", "DEVELOPER_DIR", "SDKROOT"] {
+        key_h.update(var.as_bytes());
+        key_h.update(b"=");
+        if let Some(v) = env.get(var) {
+            key_h.update(v.as_bytes());
+        }
+        key_h.update(b"\0");
+    }
+    let memo_path = memo_dir
+        .join("host-tools")
+        .join(format!("{}.json", key_h.finalize().to_hex()));
+    let now = now_secs();
+    let xcode_mtime = xcode_select_mtime();
+    if let Ok(bytes) = std::fs::read(&memo_path)
+        && let Ok(m) = serde_json::from_slice::<HostToolsMemo>(&bytes)
+        && now.saturating_sub(m.created) < HOST_TOOLS_MEMO_SECS
+        && m.xcode_link_mtime == xcode_mtime
+    {
+        return (m.cc_version, m.tools);
+    }
+    let cc = cc_version(env);
+    let tools: Vec<(String, String)> = HOST_TOOLS
+        .iter()
+        .map(|t| ((*t).to_owned(), tool_identity(t, env)))
+        .collect();
+    if let Some(parent) = memo_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+        let tmp = parent.join(format!(".tmp.{}", std::process::id()));
+        if let Ok(bytes) = serde_json::to_vec(&HostToolsMemo {
+            created: now,
+            xcode_link_mtime: xcode_mtime,
+            cc_version: cc.clone(),
+            tools: tools.clone(),
+        }) && std::fs::write(&tmp, bytes).is_ok()
+        {
+            if std::fs::rename(&tmp, &memo_path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    (cc, tools)
 }
 
 fn tool_identity(name: &str, env: &Env) -> String {
@@ -298,9 +373,10 @@ fn advertised_paths(stdout: &str, base: &Path) -> Vec<AdvertisedPath> {
         }
         let link_search = rest.starts_with("rustc-link-search=");
         for (i, _) in rest.match_indices(&base) {
-            let end = rest[i..]
+            let after_base = i + base.len();
+            let end = rest[after_base..]
                 .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'))
-                .map(|j| i + j)
+                .map(|j| after_base + j)
                 .unwrap_or(rest.len());
             let path = PathBuf::from(&rest[i..end]);
             if !path.starts_with(&base) {
@@ -419,11 +495,13 @@ impl<'a> Run<'a> {
             "source",
             &contents.source_tree(&source_root, &source_kind).ok()?,
         );
-        h.field("cc", &cc_version(&env));
-        for tool in HOST_TOOLS {
-            h.field(&format!("tool:{tool}"), &tool_identity(tool, &env));
+        let (cc, tools) = host_tools_memoised(&env, &memo);
+        h.field("cc", &cc);
+        for (tool, id) in &tools {
+            h.field(&format!("tool:{tool}"), id);
         }
         let mut dep_dirs = Vec::new();
+        let mut dep_files = Vec::new();
         for (name, value) in &env {
             if !keep_env(name) {
                 continue;
@@ -436,6 +514,8 @@ impl<'a> Run<'a> {
                 let p = PathBuf::from(value);
                 if p.is_dir() && !dep_dirs.contains(&p) {
                     dep_dirs.push(p);
+                } else if p.is_file() && !dep_files.contains(&p) {
+                    dep_files.push(p);
                 }
             }
         }
@@ -446,16 +526,24 @@ impl<'a> Run<'a> {
                 &contents.dir(dir).ok()?,
             );
         }
+        dep_files.sort();
+        for file in &dep_files {
+            h.field(
+                &format!("dep-file:{}", placeholders.encode(&file.to_string_lossy())),
+                &contents.file(file).ok()?,
+            );
+        }
         let (tier1, tier1_fields) = h.finish();
         let unit = key_inputs::unit_id(&[
             "build-script-run",
             &placeholders.encode(&out_dir.to_string_lossy()),
         ]);
-        store.append_usage(&Record::Target { profile_dir });
         Some(Run {
             real,
             env,
             manifest_dir,
+            source_root,
+            profile_dir,
             out_dir,
             store,
             placeholders,
@@ -468,12 +556,20 @@ impl<'a> Run<'a> {
     }
 
     fn tier2(&self, inputs: &[String]) -> String {
-        self.tier2_traced(inputs).0
+        self.tier2_inner(inputs, false).0
     }
 
     /// `tier2` plus its recorded fields (without the tier-1 key itself).
     fn tier2_traced(&self, inputs: &[String]) -> (String, Vec<KeyField>) {
-        let mut h = TracedHasher::default();
+        self.tier2_inner(inputs, true)
+    }
+
+    fn tier2_inner(&self, inputs: &[String], trace: bool) -> (String, Vec<KeyField>) {
+        let mut h = if trace {
+            TracedHasher::default()
+        } else {
+            TracedHasher::untraced()
+        };
         h.hash_only("version", KEY_VERSION);
         h.hash_only("tier1", &self.tier1);
         for input in inputs {
@@ -481,11 +577,21 @@ impl<'a> Run<'a> {
                 let value = self.env.get(name).map(|v| self.placeholders.encode(v));
                 h.field(input, value.as_deref().unwrap_or("\0unset"));
             } else if let Some(path) = input.strip_prefix("file:") {
-                let path = self.manifest_dir.join(self.placeholders.decode(path));
-                let content = if path.is_dir() {
-                    hash_dir(&path, &[]).map(|x| x.to_hex().to_string())
+                // Skip paths inside `OUT_DIR` / profile dir (generated by the
+                // script itself; absent before restore) and paths inside the
+                // immutable registry/git `source_root` (already hashed in tier1).
+                if path.starts_with(PROFILE_TOKEN) {
+                    continue;
+                }
+                let decoded = self.placeholders.decode(path);
+                let full = self.manifest_dir.join(&decoded);
+                if full.starts_with(&self.profile_dir) || full.starts_with(&self.source_root) {
+                    continue;
+                }
+                let content = if full.is_dir() {
+                    hash_dir(&full, &[]).map(|x| x.to_hex().to_string())
                 } else {
-                    hash_file(&path).map(|x| x.to_hex().to_string())
+                    hash_file(&full).map(|x| x.to_hex().to_string())
                 };
                 h.field(input, content.as_deref().unwrap_or("\0missing"));
             }
@@ -497,6 +603,9 @@ impl<'a> Run<'a> {
         let Ok(_shared) = self.store.shared_lock() else {
             return exec_real(self.real, args);
         };
+        self.store.append_usage(&Record::Target {
+            profile_dir: self.profile_dir.clone(),
+        });
         // Only cargo knows whether two build-script runs share an OUT_DIR;
         // they usually cannot run concurrently. A launcher orphaned by a
         // killed cargo can outlive that guarantee, though, and its
@@ -511,10 +620,15 @@ impl<'a> Run<'a> {
         if let Some(code) = self.try_hit() {
             return code;
         }
-        let Ok(_key_lock) = self.store.key_lock(&self.tier1) else {
-            return exec_real(self.real, args);
+        let (_key_lock, waited_on_lock) = match self.store.try_key_lock(&self.tier1) {
+            Ok(Some(lock)) => (lock, false),
+            Ok(None) => match self.store.key_lock(&self.tier1) {
+                Ok(lock) => (lock, true),
+                Err(_) => return exec_real(self.real, args),
+            },
+            Err(_) => return exec_real(self.real, args),
         };
-        if let Some(code) = self.try_hit() {
+        if waited_on_lock && let Some(code) = self.try_hit() {
             return code;
         }
         if let Some(code) = self.try_peer() {
@@ -720,9 +834,9 @@ impl<'a> Run<'a> {
         }
         let (key, tier2_fields) = self.tier2_traced(&inputs);
         entry.key = key.clone();
+        self.store.write_entry(&entry)?;
         self.store
             .write_manifest(&self.tier1, &Manifest { env_deps: inputs })?;
-        self.store.write_entry(&entry)?;
         key_inputs::write(
             &self.store,
             &KeyRecord {

@@ -41,12 +41,19 @@ pub fn maybe_spawn(store_root: &Path, min_free_disk_pct: f64) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let _ = Command::new(exe)
-        .args(["gc", "--auto"])
+    let mut cmd = Command::new(exe);
+    cmd.args(["gc", "--auto"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+        .stderr(Stdio::null());
+    // Detach into its own process group so `ns dev` stopping cargo's process
+    // group after cargo exits never kills or waits on background auto-gc.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let _ = cmd.spawn();
 }
 
 #[cfg(test)]

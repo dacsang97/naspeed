@@ -119,18 +119,23 @@ fn sharded(dir: &Path, name: &str, ext: &str) -> PathBuf {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8], tmp_dir: &Path) -> io::Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = tmp_dir.join(format!(
-        "w.{}.{}.{}",
+        "w.{}.{}.{seq}.{}",
         std::process::id(),
         now_nanos(),
         path.file_name()
             .map(|n| n.to_string_lossy())
             .unwrap_or_default()
     ));
-    std::fs::write(&tmp, bytes)?;
+    if let Err(e) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
@@ -146,22 +151,26 @@ fn now_nanos() -> u128 {
 impl Store {
     /// Open (creating the layout if needed) an existing store root.
     pub fn open(root: &Path, cow_mode: CowMode) -> Result<Store> {
-        for sub in [
-            "objects",
-            "entries",
-            "manifests",
-            "locks",
-            "tmp",
-            "memo",
-            "tests",
-            "actions",
-            "trees",
-            "leases",
-            "staging",
-            "views",
-        ] {
-            std::fs::create_dir_all(root.join(sub))
-                .with_context(|| format!("create {}", root.join(sub).display()))?;
+        // Fast path: once the newest layout directory (`views`) and `objects`
+        // exist, skip 12 `create_dir_all` syscalls on every rustc invocation.
+        if !(root.join("views").is_dir() && root.join("objects").is_dir()) {
+            for sub in [
+                "objects",
+                "entries",
+                "manifests",
+                "locks",
+                "tmp",
+                "memo",
+                "tests",
+                "actions",
+                "trees",
+                "leases",
+                "staging",
+                "views",
+            ] {
+                std::fs::create_dir_all(root.join(sub))
+                    .with_context(|| format!("create {}", root.join(sub).display()))?;
+            }
         }
         Ok(Store {
             root: root.to_path_buf(),
@@ -252,6 +261,12 @@ impl Store {
             Mode::Exclusive,
         )
     }
+    pub fn try_key_lock(&self, tier1: &str) -> io::Result<Option<FileLock>> {
+        key_lock::try_lock(
+            &self.root.join("locks").join(format!("{tier1}.lock")),
+            Mode::Exclusive,
+        )
+    }
 
     pub fn read_entry(&self, key: &str) -> Option<Entry> {
         let text = std::fs::read(self.entry_path(key)).ok()?;
@@ -289,21 +304,39 @@ impl Store {
     /// Put `src`'s content into `objects/` (cloned, so free on CoW volumes)
     /// and return its hash and size. Existing objects are reused.
     pub fn ingest_object(&self, src: &Path) -> Result<(String, u64)> {
-        self.ingest(src, false)
+        self.ingest(src, None, false)
     }
 
-    /// Never reuse an existing digest path on size alone. A bad same-size
-    /// object is replaced atomically by the newly compiled bytes.
-    pub(crate) fn ingest_verified_object(&self, src: &Path) -> Result<(String, u64)> {
-        self.ingest(src, true)
+    /// Like `ingest_object`, reusing a `(blake3_hex, size)` already computed
+    /// while streaming `src` (e.g., fused with baked-path scanning). When
+    /// `verify` is set, an existing digest path is verified before reuse and a
+    /// corrupt same-size object is replaced atomically.
+    pub(crate) fn ingest_object_prehashed(
+        &self,
+        src: &Path,
+        prehashed: Option<(String, u64)>,
+        verify: bool,
+    ) -> Result<(String, u64)> {
+        self.ingest(src, prehashed, verify)
     }
 
-    fn ingest(&self, src: &Path, verify: bool) -> Result<(String, u64)> {
-        let hash = content_hash::hash_file(src)
-            .with_context(|| format!("hash {}", src.display()))?
-            .to_hex()
-            .to_string();
-        let size = std::fs::metadata(src)?.len();
+    fn ingest(
+        &self,
+        src: &Path,
+        prehashed: Option<(String, u64)>,
+        verify: bool,
+    ) -> Result<(String, u64)> {
+        let src_meta = std::fs::metadata(src)?;
+        let (hash, size) = match prehashed {
+            Some((hash, size)) if size == src_meta.len() => (hash, size),
+            _ => {
+                let hash = content_hash::hash_file(src)
+                    .with_context(|| format!("hash {}", src.display()))?
+                    .to_hex()
+                    .to_string();
+                (hash, src_meta.len())
+            }
+        };
         let dst = self.object_path(&hash);
         if if verify {
             action_cache::verify_object(self, &hash, size)
@@ -325,9 +358,12 @@ impl Store {
         cow_copy::clone_or_copy(src, &tmp, mode)
             .with_context(|| format!("store {}", src.display()))?;
         // Read-only, exec bits kept: binaries must run from the CAS.
-        let mode = crate::platform::mode_of(&std::fs::metadata(src)?) & !0o222;
-        crate::platform::set_mode(&tmp, mode)?;
-        place_object(&tmp, &dst, size)?;
+        let mode = crate::platform::mode_of(&src_meta) & !0o222;
+        if let Err(e) = crate::platform::set_mode(&tmp, mode) {
+            let _ = crate::platform::remove_file(&tmp);
+            return Err(e.into());
+        }
+        place_object(&tmp, &dst, size, verify)?;
         Ok((hash, size))
     }
 
@@ -338,10 +374,10 @@ impl Store {
             std::fs::create_dir_all(parent)?;
         }
         // Strip write bits, keep the rest (exec bits included).
-        let mode = crate::platform::mode_of(&std::fs::metadata(tmp)?) & !0o222;
+        let meta = std::fs::metadata(tmp)?;
+        let mode = crate::platform::mode_of(&meta) & !0o222;
         crate::platform::set_mode(tmp, mode)?;
-        let size = std::fs::metadata(tmp)?.len();
-        place_object(tmp, &dst, size)?;
+        place_object(tmp, &dst, meta.len(), false)?;
         Ok(())
     }
 
@@ -393,10 +429,23 @@ pub fn disk_below(dir: &Path, min_pct: f64) -> bool {
 
 /// Rename a finished object into place. Objects are content-addressed, so a
 /// concurrent writer that got there first (Windows refuses to replace its
-/// read-only file) leaves exactly the bytes we wanted.
-fn place_object(tmp: &Path, dst: &Path, size: u64) -> std::io::Result<()> {
+/// read-only file) leaves exactly the bytes we wanted — unless `replace` is
+/// set (healing a corrupt same-size object), in which case we clear read-only
+/// on `dst` and retry.
+fn place_object(tmp: &Path, dst: &Path, size: u64, replace: bool) -> std::io::Result<()> {
     match std::fs::rename(tmp, dst) {
         Ok(()) => Ok(()),
+        Err(e) if replace => {
+            let _ = crate::platform::set_mode(dst, 0o644);
+            let _ = crate::platform::remove_file(dst);
+            match std::fs::rename(tmp, dst) {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    let _ = crate::platform::remove_file(tmp);
+                    Err(e)
+                }
+            }
+        }
         Err(_) if std::fs::metadata(dst).is_ok_and(|m| m.len() == size) => {
             let _ = crate::platform::remove_file(tmp);
             Ok(())
@@ -432,7 +481,7 @@ mod tests {
         let tmp = dir.path().join("tmp");
         std::fs::write(&tmp, b"same").unwrap();
         crate::platform::set_mode(&tmp, 0o444).unwrap();
-        place_object(&tmp, &dst, 4).unwrap();
+        place_object(&tmp, &dst, 4, false).unwrap();
         assert_eq!(std::fs::read(&dst).unwrap(), b"same");
         assert!(!tmp.exists());
         crate::platform::remove_file(&dst).unwrap();

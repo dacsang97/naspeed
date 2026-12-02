@@ -48,10 +48,16 @@ fn parse(text: &str) -> Option<Reservation> {
 }
 
 pub fn write_reservation(dir: &Path, slot: usize, r: Reservation) {
-    let _ = std::fs::write(
-        reservation_path(dir, slot),
-        format!("{} {}\n", r.pid, r.estimate),
-    );
+    let path = reservation_path(dir, slot);
+    let tmp = dir.join(format!("{slot}.res.tmp.{}", std::process::id()));
+    let content = format!("{} {}\n", r.pid, r.estimate);
+    if std::fs::write(&tmp, content).is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 
 /// Reservations of slots other than `mine` whose holder is alive. Stale files
@@ -94,6 +100,35 @@ pub fn outstanding(others: &[Reservation], rss: impl Fn(u32) -> Option<u64>) -> 
             r.estimate.saturating_sub(used)
         })
         .sum()
+}
+
+/// Tree footprint for admission: an exited process contributes 0 remaining
+/// demand (`Some(u64::MAX)` saturates its estimate to 0) instead of spiking
+/// back to 100% of its reservation during teardown.
+fn live_tree_footprint(pid: u32) -> Option<u64> {
+    match process_tree::tree_footprint_bytes(pid) {
+        Some(bytes) => Some(bytes),
+        None if !pid_alive(pid) => Some(u64::MAX),
+        None => None,
+    }
+}
+
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid <= 1 {
+        return false;
+    }
+    // SAFETY: signal 0 only probes process existence.
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+fn pid_alive(_pid: u32) -> bool {
+    true
 }
 
 /// The admission rule, free of OS calls so it can be tested.
@@ -151,10 +186,15 @@ impl SwapSample {
 /// The swap rule, free of OS calls: the next sample to keep, and whether
 /// the machine counts as swapping at `now_ms`.
 pub fn swap_growth(prev: Option<SwapSample>, now_ms: u64, swapped_out: u64) -> (SwapSample, bool) {
+    // On wall-clock rollback (`now_ms < p.at_ms`), discard any future hold so
+    // a clock jump never stalls builds indefinitely.
+    let hold_from_prev = prev
+        .filter(|p| now_ms >= p.at_ms)
+        .map_or(0, |p| p.hold_until_ms.min(now_ms.saturating_add(SWAP_HOLD_MS)));
     let fresh = SwapSample {
         at_ms: now_ms,
         swapped_out,
-        hold_until_ms: prev.map_or(0, |p| p.hold_until_ms),
+        hold_until_ms: hold_from_prev,
     };
     let Some(prev) = prev.filter(|p| now_ms >= p.at_ms && now_ms - p.at_ms <= SWAP_STALE_MS) else {
         // Nothing recent to compare with: start a new window.
@@ -224,7 +264,7 @@ pub struct Decision {
 pub fn decide(dir: &Path, slots: usize, slot: usize, estimate: u64, floor: u64) -> Decision {
     let _admit = key_lock::lock(&dir.join("admit.lock"), Mode::Exclusive).ok();
     let others = live_reservations(dir, slots, Some(slot));
-    let pending = outstanding(&others, process_tree::tree_footprint_bytes);
+    let pending = outstanding(&others, live_tree_footprint);
     // Sampled on every decision, so the window stays current during a build.
     let swapping = swapping(dir);
     let pressure = !others.is_empty() && (swapping || memory_probe::under_pressure());
@@ -283,7 +323,7 @@ pub fn wait_admitted(
             next_log += Duration::from_secs(30);
         }
         std::thread::sleep(delay);
-        delay = (delay * 2).min(Duration::from_secs(1));
+        delay = (delay * 2).min(Duration::from_millis(200));
     }
 }
 
@@ -463,5 +503,19 @@ mod tests {
         drop(a);
         let waited = waiter.join().unwrap();
         assert!(waited >= Duration::from_millis(300));
+    }
+
+    #[test]
+    fn swap_growth_clears_hold_on_clock_rollback() {
+        let held = SwapSample {
+            at_ms: 100_000,
+            swapped_out: 500 * 1024 * 1024,
+            hold_until_ms: 110_000,
+        };
+        // Clock jumps backward to 50_000: must not stay held for 60 seconds.
+        let (next, swapping) = swap_growth(Some(held), 50_000, 500 * 1024 * 1024);
+        assert!(!swapping);
+        assert_eq!(next.hold_until_ms, 0);
+        assert_eq!(next.at_ms, 50_000);
     }
 }

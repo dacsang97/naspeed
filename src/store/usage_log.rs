@@ -286,63 +286,97 @@ pub fn open_index(root: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-/// Fold `usage.log` into the index. Caller holds the exclusive store lock,
-/// so no wrapper is appending while the file is renamed away.
+/// Fold `usage.log` (and any leftover `usage.*.merging` files from a crashed
+/// prior merge) into the index. Caller holds the exclusive store lock, so no
+/// wrapper is appending while the file is renamed away.
 pub fn merge(root: &Path, conn: &mut Connection) -> Result<usize> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("usage.") && n.ends_with(".merging"))
+        })
+        .collect();
+    files.sort();
     let path = log_path(root);
     let merging = root.join(format!("usage.{}.merging", std::process::id()));
     match std::fs::rename(&path, &merging) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Ok(()) => files.push(merging),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    let text = std::fs::read_to_string(&merging)?;
+    if files.is_empty() {
+        return Ok(0);
+    }
     let tx = conn.transaction()?;
     let mut n = 0;
     let mut days: std::collections::BTreeMap<i64, Totals> = Default::default();
-    for text_line in text.lines() {
-        let Some((ts, parsed, totals)) = parse_line(text_line) else {
+    for file in &files {
+        let Ok(raw) = std::fs::read(file) else {
             continue;
         };
-        days.entry(ts / 86_400).or_default().add(&totals);
-        match parsed {
-            Parsed::Hit(key) => {
-                register_from_file(&tx, root, key, ts)?;
-                tx.execute(
-                    "UPDATE entries SET hits = hits + 1, saved_ms = saved_ms + ?3,
-                     last_used = max(last_used, ?2) WHERE key = ?1",
-                    params![key, ts, totals.saved_ms as i64],
-                )?;
+        let text = String::from_utf8_lossy(&raw);
+        for text_line in text.lines() {
+            let Some((ts, parsed, totals)) = parse_line(text_line) else {
+                continue;
+            };
+            days.entry(ts / 86_400).or_default().add(&totals);
+            match parsed {
+                Parsed::Hit(key) => {
+                    let changed = tx.execute(
+                        "UPDATE entries SET hits = hits + 1, saved_ms = saved_ms + ?3,
+                         last_used = max(last_used, ?2) WHERE key = ?1",
+                        params![key, ts, totals.saved_ms as i64],
+                    )?;
+                    if changed == 0 {
+                        register_from_file(&tx, root, key, ts)?;
+                        tx.execute(
+                            "UPDATE entries SET hits = hits + 1, saved_ms = saved_ms + ?3,
+                             last_used = max(last_used, ?2) WHERE key = ?1",
+                            params![key, ts, totals.saved_ms as i64],
+                        )?;
+                    }
+                }
+                Parsed::Miss {
+                    key,
+                    crate_name,
+                    size,
+                } => {
+                    tx.execute(
+                        "INSERT INTO entries (key, crate_name, size, created, last_used)
+                         VALUES (?1, ?2, ?3, ?4, ?4)
+                         ON CONFLICT(key) DO UPDATE SET last_used = max(last_used, ?4)",
+                        params![key, crate_name, size, ts],
+                    )?;
+                }
+                Parsed::Target(dir) => {
+                    tx.execute(
+                        "INSERT INTO targets (profile_dir, last_seen) VALUES (?1, ?2)
+                         ON CONFLICT(profile_dir) DO UPDATE SET last_seen = max(last_seen, ?2)",
+                        params![dir, ts],
+                    )?;
+                }
+                Parsed::Touch(key) => {
+                    let changed = tx.execute(
+                        "UPDATE entries SET last_used = max(last_used, ?2) WHERE key = ?1",
+                        params![key, ts],
+                    )?;
+                    if changed == 0 {
+                        register_from_file(&tx, root, key, ts)?;
+                        tx.execute(
+                            "UPDATE entries SET last_used = max(last_used, ?2) WHERE key = ?1",
+                            params![key, ts],
+                        )?;
+                    }
+                }
+                Parsed::Other => {}
             }
-            Parsed::Miss {
-                key,
-                crate_name,
-                size,
-            } => {
-                tx.execute(
-                    "INSERT INTO entries (key, crate_name, size, created, last_used)
-                     VALUES (?1, ?2, ?3, ?4, ?4)
-                     ON CONFLICT(key) DO UPDATE SET last_used = max(last_used, ?4)",
-                    params![key, crate_name, size, ts],
-                )?;
-            }
-            Parsed::Target(dir) => {
-                tx.execute(
-                    "INSERT INTO targets (profile_dir, last_seen) VALUES (?1, ?2)
-                     ON CONFLICT(profile_dir) DO UPDATE SET last_seen = max(last_seen, ?2)",
-                    params![dir, ts],
-                )?;
-            }
-            Parsed::Touch(key) => {
-                register_from_file(&tx, root, key, ts)?;
-                tx.execute(
-                    "UPDATE entries SET last_used = max(last_used, ?2) WHERE key = ?1",
-                    params![key, ts],
-                )?;
-            }
-            Parsed::Other => {}
+            n += 1;
         }
-        n += 1;
     }
     let cols = DAILY_COUNTERS.join(", ");
     let marks = (2..=DAILY_COUNTERS.len() + 1)
@@ -364,7 +398,9 @@ pub fn merge(root: &Path, conn: &mut Connection) -> Result<usize> {
         tx.execute(&sql, values.as_slice())?;
     }
     tx.commit()?;
-    std::fs::remove_file(&merging)?;
+    for file in files {
+        let _ = std::fs::remove_file(&file);
+    }
     Ok(n)
 }
 

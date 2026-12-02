@@ -36,14 +36,18 @@ use tree_sampler::TreeSampler;
 /// How often a background job looks for idle capacity.
 const BACKGROUND_POLL: Duration = Duration::from_millis(500);
 
-/// Held while a real rustc runs (passthrough or miss); hits never take one.
-pub struct RustcPermit {
-    sampler: Mutex<Option<TreeSampler>>,
+struct PermitCapacity {
     // Field order matters: the reservation file goes before the slot lock
     // is released, so nobody reads it as belonging to the next holder.
     reservation: Option<ReservationFile>,
     _slot: Option<slot_pool::Slot>,
     _foreground: Option<FileLock>,
+}
+
+/// Held while a real rustc runs (passthrough or miss); hits never take one.
+pub struct RustcPermit {
+    sampler: Mutex<Option<TreeSampler>>,
+    capacity: Mutex<Option<PermitCapacity>>,
     dir: PathBuf,
     background: bool,
     config_dir: PathBuf,
@@ -67,7 +71,9 @@ impl RustcPermit {
     /// count only what its tree has not allocated yet; start watching the
     /// tree's footprint.
     pub fn started(&self, pid: u32) {
-        if let Some(r) = &self.reservation {
+        if let Ok(cap) = self.capacity.lock()
+            && let Some(r) = cap.as_ref().and_then(|c| c.reservation.as_ref())
+        {
             let reservation = admission::Reservation {
                 pid,
                 estimate: r.estimate,
@@ -80,8 +86,8 @@ impl RustcPermit {
         }
     }
 
-    /// Learn this job's peak (its whole tree's) from its exited child for
-    /// next time.
+    /// Release the slot, reservation, and foreground lock immediately once
+    /// rustc exits, then learn this job's peak (its whole tree's) for next time.
     pub fn finished(&self, child: &Child) {
         let sampled = self
             .sampler
@@ -94,6 +100,11 @@ impl RustcPermit {
         } else {
             peak_memory::child_peak_bytes(child)
         };
+        // Drop reservation & slot lock BEFORE SQLite I/O so waiting rustc jobs
+        // can start immediately instead of blocking on peak recording.
+        if let Ok(mut cap) = self.capacity.lock() {
+            cap.take();
+        }
         if let (Some(key), Some(peak)) = (&self.job_key, peak) {
             peak_memory::record(&self.config_dir, key, peak);
         }
@@ -158,33 +169,36 @@ pub fn acquire(settings: &Settings, args: &[OsString]) -> RustcPermit {
         }
     };
     let mut reservation = None;
-    // `min_free_mem_mb = 0` turns memory admission off.
-    if let Some(slot) = &slot
-        && settings.min_free_mem_mb > 0
-    {
-        // Our slot is ours now; whatever its previous holder left is stale.
+    if let Some(slot) = &slot {
+        // Our slot is ours now; whatever its previous holder left is stale
+        // (remove even when `min_free_mem_mb = 0` so other wrappers don't see it).
         let _ = std::fs::remove_file(admission::reservation_path(&dir, slot.index));
-        let estimate = peak_memory::estimate(&settings.config_dir, job_key.as_deref());
-        let floor = settings.min_free_mem_mb.saturating_mul(1024 * 1024);
-        let waited =
-            admission::wait_admitted(&dir, settings.slots, slot.index, estimate, floor, || {
-                mark_starved(&dir, &mut starved)
+        // `min_free_mem_mb = 0` turns memory admission off.
+        if settings.min_free_mem_mb > 0 {
+            let estimate = peak_memory::estimate(&settings.config_dir, job_key.as_deref());
+            let floor = settings.min_free_mem_mb.saturating_mul(1024 * 1024);
+            let waited =
+                admission::wait_admitted(&dir, settings.slots, slot.index, estimate, floor, || {
+                    mark_starved(&dir, &mut starved)
+                });
+            if waited >= Duration::from_millis(100) {
+                tracing::info!(waited_ms = waited.as_millis() as u64, job = ?job_key, "memory admission wait");
+            }
+            reservation = Some(ReservationFile {
+                dir: dir.clone(),
+                slot: slot.index,
+                estimate,
             });
-        if waited >= Duration::from_millis(100) {
-            tracing::info!(waited_ms = waited.as_millis() as u64, job = ?job_key, "memory admission wait");
         }
-        reservation = Some(ReservationFile {
-            dir: dir.clone(),
-            slot: slot.index,
-            estimate,
-        });
     }
     drop(starved);
     RustcPermit {
         sampler: Mutex::new(None),
-        reservation,
-        _slot: slot,
-        _foreground: foreground,
+        capacity: Mutex::new(Some(PermitCapacity {
+            reservation,
+            _slot: slot,
+            _foreground: foreground,
+        })),
         dir,
         background: false,
         config_dir: settings.config_dir.clone(),
@@ -220,9 +234,9 @@ pub fn acquire_background(
             // warm-up is optional, so it does not run.
             slot_pool::TryAcquire::Unusable => return None,
         };
+        let _ = std::fs::remove_file(admission::reservation_path(&dir, slot.index));
         let mut reservation = None;
         if settings.min_free_mem_mb > 0 {
-            let _ = std::fs::remove_file(admission::reservation_path(&dir, slot.index));
             if !admission::decide(&dir, settings.slots, slot.index, estimate, floor).ok {
                 drop(slot);
                 std::thread::sleep(BACKGROUND_POLL);
@@ -236,9 +250,11 @@ pub fn acquire_background(
         }
         return Some(RustcPermit {
             sampler: Mutex::new(None),
-            reservation,
-            _slot: Some(slot),
-            _foreground: None,
+            capacity: Mutex::new(Some(PermitCapacity {
+                reservation,
+                _slot: Some(slot),
+                _foreground: None,
+            })),
             dir,
             background: true,
             config_dir: settings.config_dir.clone(),

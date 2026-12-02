@@ -98,6 +98,16 @@ pub fn check(
     if inv.print || inv.output_file || inv.unstable {
         return Err("print/-o/-Z".into());
     }
+    if inv.tokens.iter().any(|t| {
+        t.flag == "--sysroot"
+            || (t.flag == "-C"
+                && t.value
+                    .as_deref()
+                    .and_then(|v| v.to_str())
+                    .is_some_and(|v| v.starts_with("profile-use=") || v == "save-temps" || v.starts_with("save-temps=")))
+    }) {
+        return Err("unkeyed sysroot/profile-use/save-temps".into());
+    }
     let [input] = inv.inputs.as_slice() else {
         return Err(format!("{} inputs", inv.inputs.len()));
     };

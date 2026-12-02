@@ -149,13 +149,16 @@ impl DigestMemo {
                     // the recent-write window (fresh checkout/copy).
                     Some(entry) if entry.signature == signature => FileProbe::Same,
                     _ => {
-                        // Signature-only entries carry an empty digest; a
-                        // later `digest()` still has to read the file.
-                        // Never clobber an entry holding a digest.
-                        self.entries
-                            .entry(path.to_path_buf())
-                            .or_insert(Entry { signature, digest: String::new() })
-                            .signature = signature;
+                        // Signature moved: drop any previously cached digest so
+                        // `digest()` must re-hash the modified file instead of
+                        // returning the stale digest under the new signature.
+                        self.entries.insert(
+                            path.to_path_buf(),
+                            Entry {
+                                signature,
+                                digest: String::new(),
+                            },
+                        );
                         FileProbe::Changed
                     }
                 }
@@ -176,10 +179,18 @@ impl DigestMemo {
     /// absent state for manifests that legitimately don't exist.
     pub fn prime(&mut self, path: &Path) {
         if let Ok(signature) = stat_signature(path) {
-            self.entries
-                .entry(path.to_path_buf())
-                .or_insert(Entry { signature, digest: String::new() })
-                .signature = signature;
+            match self.entries.get(path) {
+                Some(entry) if entry.signature == signature => {}
+                _ => {
+                    self.entries.insert(
+                        path.to_path_buf(),
+                        Entry {
+                            signature,
+                            digest: String::new(),
+                        },
+                    );
+                }
+            }
             self.absent.remove(path);
         } else {
             self.entries.remove(path);
@@ -225,6 +236,7 @@ impl DigestMemo {
     /// Forget one path (rename-out, delete).
     pub fn invalidate(&mut self, path: &Path) {
         self.entries.remove(path);
+        self.absent.remove(path);
     }
 
     pub fn len(&self) -> usize {
@@ -300,5 +312,34 @@ mod tests {
         assert_eq!(memo.probe(&path), FileProbe::Changed);
         assert_eq!(memo.probe(&path), FileProbe::Same);
         assert_eq!(memo.probe(&dir.path().join("nope")), FileProbe::Missing);
+    }
+
+    #[test]
+    fn probe_and_prime_clear_stale_digest_when_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("src.rs");
+        let t1 = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+        let t2 = filetime::FileTime::from_unix_time(1_600_000_100, 0);
+        let t3 = filetime::FileTime::from_unix_time(1_600_000_200, 0);
+        std::fs::write(&path, b"fn a() {}").unwrap();
+        filetime::set_file_mtime(&path, t1).unwrap();
+
+        let mut memo = DigestMemo::new();
+        let d1 = memo.digest(&path).unwrap();
+        assert_eq!(d1, blake3::hash(b"fn a() {}").to_hex().to_string());
+
+        // Modify file, probe first, then ask for digest: must NOT return d1.
+        std::fs::write(&path, b"fn b() { 1 }").unwrap();
+        filetime::set_file_mtime(&path, t2).unwrap();
+        assert_eq!(memo.probe(&path), FileProbe::Changed);
+        let d2 = memo.digest(&path).unwrap();
+        assert_eq!(d2, blake3::hash(b"fn b() { 1 }").to_hex().to_string());
+
+        // Modify again, prime first, then ask for digest: must NOT return d2.
+        std::fs::write(&path, b"fn c() { 2 }").unwrap();
+        filetime::set_file_mtime(&path, t3).unwrap();
+        memo.prime(&path);
+        let d3 = memo.digest(&path).unwrap();
+        assert_eq!(d3, blake3::hash(b"fn c() { 2 }").to_hex().to_string());
     }
 }

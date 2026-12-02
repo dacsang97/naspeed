@@ -268,12 +268,17 @@ struct Application {
   std::unique_ptr<MemoryBuffer> bytes;
   PatchPlan plan; // StringRefs borrow bytes.
 
-  void registerBase(void *handle) {
+  bool registerBase(void *handle) {
+    auto *table = static_cast<Dispatch **>(dlsym(handle, "__ns_patch_table_v2"));
+    auto *gate = static_cast<uint64_t *>(dlsym(handle, "__ns_patch_gate_v2"));
+    if (!table || !gate) {
+      dlclose(handle);
+      return false;
+    }
     bases.emplace_back(handle, &dlclose);
-    tables.push_back(
-        static_cast<Dispatch **>(dlsym(handle, "__ns_patch_table_v2")));
-    gates.push_back(
-        static_cast<uint64_t *>(dlsym(handle, "__ns_patch_gate_v2")));
+    tables.push_back(table);
+    gates.push_back(gate);
+    return true;
   }
 
   bool install(std::unique_ptr<MemoryBuffer> &candidate, PatchPlan &next) {
@@ -288,6 +293,11 @@ struct Application {
       fresh = openImage(next.base);
       if (!fresh)
         return false;
+      if (!dlsym(fresh, "__ns_patch_table_v2") ||
+          !dlsym(fresh, "__ns_patch_gate_v2")) {
+        dlclose(fresh);
+        return false;
+      }
     }
     auto revision = std::make_unique<Revision>();
     for (size_t i = 0; i < next.patches.size(); ++i) {
@@ -318,8 +328,8 @@ struct Application {
       revision->images.emplace_back(image, &dlclose);
       revision->functions.push_back(procedure);
     }
-    if (fresh)
-      registerBase(fresh);
+    if (fresh && !registerBase(fresh))
+      return false;
     revision->dispatch.functions = revision->functions.data();
     Dispatch *published = &revision->dispatch;
     if (active)
@@ -496,8 +506,7 @@ static bool launchPatched(std::unique_ptr<MemoryBuffer> bytes, StringRef generat
     return false;
   auto entry = reinterpret_cast<int (*)(int, char **)>(dlsym(base, "main"));
   Application app;
-  app.registerBase(base);
-  if (!entry || !app.tables[0] || !app.gates[0] || !app.install(bytes, plan))
+  if (!app.registerBase(base) || !entry || !app.install(bytes, plan))
     return false;
   *_NSGetArgc() = argc;
   *_NSGetArgv() = argv;

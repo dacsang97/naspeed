@@ -204,11 +204,23 @@ pub fn run(args: &PatchArgs) -> Result<u8> {
         .context("no items.map; run `ns build --lazy-ir` first")?;
     let source_dir = fs::read_to_string(generation.join("nasc-source.txt"))
         .context("no nasc-source.txt; run `ns build --lazy-ir` first")?;
-    let source_root = Path::new(source_dir.trim())
-        .parent()
-        .and_then(Path::parent)
-        .unwrap_or_else(|| Path::new("."))
-        .join("src");
+    let source_path = Path::new(source_dir.trim());
+    // Walk ancestors to find the crate's `src` dir (handles both `src/main.rs`
+    // and `src/bin/foo.rs`), falling back to `Cargo.toml`'s sibling `src/`.
+    let source_root = source_path
+        .ancestors()
+        .skip(1)
+        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("src"))
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            source_path
+                .ancestors()
+                .skip(1)
+                .find(|p| p.join("Cargo.toml").is_file())
+                .map(|p| p.join("src"))
+        })
+        .or_else(|| source_path.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
     let out = Command::new(&nasc)
         .arg("map")
         .arg(&source_root)
@@ -226,25 +238,21 @@ pub fn run(args: &PatchArgs) -> Result<u8> {
         let is_selector = leaves.contains(&leaf.as_str());
         let old = baseline.get(leaf);
         match old {
-            None if !is_selector => bail!("new function {leaf}; run `ns build --lazy-ir`"),
-            None => continue,
+            None => bail!("new function {leaf}; run `ns build --lazy-ir`"),
             Some(prev) => {
                 // A same-leaf set (overloads/siblings) compares by qualified name.
                 for now in cur {
                     let was = prev.iter().find(|p| p.name == now.name);
                     match was {
-                        None if !is_selector => {
+                        None => {
                             bail!("new function {}; run `ns build --lazy-ir`", now.name)
                         }
-                        None => continue,
                         Some(prev) => {
                             if now.params != prev.params || now.ret != prev.ret {
-                                if is_selector {
-                                    bail!(
-                                        "signature changed for {}; run `ns build --lazy-ir`",
-                                        now.name
-                                    );
-                                }
+                                bail!(
+                                    "signature changed for {}; run `ns build --lazy-ir`",
+                                    now.name
+                                );
                             } else if now.hash != prev.hash && !is_selector {
                                 bail!(
                                     "non-selector body changed ({}); run `ns build --lazy-ir`",
@@ -255,7 +263,7 @@ pub fn run(args: &PatchArgs) -> Result<u8> {
                     }
                 }
                 for prev in prev {
-                    if !cur.iter().any(|n| n.name == prev.name) && !is_selector {
+                    if !cur.iter().any(|n| n.name == prev.name) {
                         bail!("removed function {}; run `ns build --lazy-ir`", prev.name);
                     }
                 }
@@ -263,7 +271,7 @@ pub fn run(args: &PatchArgs) -> Result<u8> {
         }
     }
     for leaf in baseline.keys() {
-        if !current.contains_key(leaf) && !leaves.contains(&leaf.as_str()) {
+        if !current.contains_key(leaf) {
             bail!("removed function {leaf}; run `ns build --lazy-ir`");
         }
     }
@@ -327,32 +335,53 @@ pub fn run(args: &PatchArgs) -> Result<u8> {
             if !status.success() {
                 bail!("emit-obj failed for slot {i}; run `ns build --lazy-ir`");
             }
-            let key = sha256_hex(&obj)?;
-            let dest = scope.join(&key).join("app.dylib");
-            if !dest.is_file() {
+            let mut key_h = Sha256::new();
+            key_h.update(plan.base.as_bytes());
+            key_h.update(b"\0");
+            key_h.update(i.to_le_bytes());
+            key_h.update(b"\0");
+            key_h.update(fs::read(&obj)?);
+            let digest = key_h.finalize();
+            let mut key = String::with_capacity(64);
+            for b in digest {
+                use std::fmt::Write;
+                let _ = write!(&mut key, "{b:02x}");
+            }
+            let dest_dir = scope.join(&key);
+            let dest = dest_dir.join("app.dylib");
+            let dest_receipt = dest_dir.join("app.sha256");
+            if !(dest.is_file() && dest_receipt.is_file()) {
                 let stage = work.join(format!("publish-{key}"));
+                let _ = fs::remove_dir_all(&stage);
                 fs::create_dir(&stage)?;
                 let image = stage.join("app.dylib");
-                let status = Command::new(env.get("linker").unwrap())
+                let linker = env.get("linker").context("link-env missing linker")?;
+                let version = env.get("version").context("link-env missing version")?;
+                let sdk = env.get("sdk").context("link-env missing sdk")?;
+                let std_lib = env.get("std").context("link-env missing std")?;
+                let std_dir = Path::new(std_lib)
+                    .parent()
+                    .context("link-env std path has no parent")?;
+                let status = Command::new(linker)
                     .args([
                         "-flavor", "darwin", "-dylib", "-arch", "arm64",
                         "-platform_version", "macos",
                     ])
-                    .arg(env.get("version").unwrap())
-                    .arg(env.get("version").unwrap())
+                    .arg(version)
+                    .arg(version)
                     .arg("-syslibroot")
-                    .arg(env.get("sdk").unwrap())
+                    .arg(sdk)
                     .arg("-install_name")
-                    .arg(&image)
+                    .arg(&dest)
                     .arg("-dead_strip")
                     .arg("-exported_symbol")
                     .arg(format!("___ns_patch_impl_{i}"))
                     .arg(&obj)
                     .arg("-needed_library")
                     .arg(&plan.base)
-                    .arg(env.get("std").unwrap())
+                    .arg(std_lib)
                     .arg("-rpath")
-                    .arg(Path::new(env.get("std").unwrap()).parent().unwrap())
+                    .arg(std_dir)
                     .arg("-lSystem")
                     .arg("-o")
                     .arg(&image)
@@ -361,13 +390,17 @@ pub fn run(args: &PatchArgs) -> Result<u8> {
                 if !status.success() {
                     bail!("link failed for slot {i}");
                 }
-                fs::create_dir(scope.join(&key))?;
-                fs::rename(&stage, scope.join(&key)).or_else(|_| {
-                    if dest.is_file() {
+                let digest = sha256_hex(&image)?;
+                let receipt = stage.join("app.sha256");
+                fs::write(&receipt, format!("{digest}\n"))?;
+                File::open(&image)?.set_modified(std::time::UNIX_EPOCH)?;
+                File::open(&receipt)?.set_modified(std::time::UNIX_EPOCH)?;
+                fs::rename(&stage, &dest_dir).or_else(|err| {
+                    if dest.is_file() && dest_receipt.is_file() {
                         let _ = fs::remove_dir_all(&stage);
                         Ok(())
                     } else {
-                        Err(std::io::Error::other("publish rename failed"))
+                        Err(err)
                     }
                 })?;
             }
@@ -398,6 +431,9 @@ pub fn run(args: &PatchArgs) -> Result<u8> {
     fs::File::open(&live_stage)?.set_modified(std::time::UNIX_EPOCH)?;
     fs::rename(&live_stage, &live_path)?;
     let _ = fs::remove_dir_all(&work);
+    // Reset generation dir mtime so Cargo's dep-info check does not think
+    // the executable became dirty and trigger a full rebuild.
+    let _ = filetime::set_file_mtime(&generation, filetime::FileTime::from_unix_time(0, 0));
     println!("ns patch: {} slot(s) repatched", plan.slots.len());
     Ok(0)
 }

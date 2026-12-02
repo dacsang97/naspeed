@@ -112,7 +112,9 @@ fn compare(fresh: Vec<u8>, cached: Vec<u8>, paths: &Paths, stem: &str, exe: &str
     mask_macho(&mut cached);
     if fresh == cached {
         Verdict::Same { compared: 1 }
-    } else if !contains(&cached, &bytes(paths.profile_dir)) {
+    } else if contains(&fresh, &bytes(paths.profile_dir))
+        && !contains(&cached, &bytes(paths.profile_dir))
+    {
         Verdict::PathDependent {
             files: vec![exe.to_owned()],
         }

@@ -30,13 +30,24 @@ pub fn read_xattr(path: &Path) -> Option<String> {
 }
 
 /// The memoised hash if the file has not changed since it was stamped.
-fn memoised(path: &Path) -> Option<String> {
+pub(crate) fn memoised_with_meta(path: &Path, meta: &std::fs::Metadata) -> Option<String> {
     let value = read_xattr(path)?;
     let mut parts = value.split(':');
     let (hash, size, mtime) = (parts.next()?, parts.next()?, parts.next()?);
-    let (cur_size, cur_mtime) = stat_stamp(path).ok()?;
-    (size.parse::<u64>().ok()? == cur_size && mtime.parse::<u128>().ok()? == cur_mtime)
+    let cur_mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    (size.parse::<u64>().ok()? == meta.len() && mtime.parse::<u128>().ok()? == cur_mtime)
         .then(|| hash.to_owned())
+}
+
+/// The memoised hash if the file has not changed since it was stamped.
+fn memoised(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    memoised_with_meta(path, &meta)
 }
 
 /// Record `hash` (the file's content hash) on `path`. Best effort: a volume

@@ -19,8 +19,29 @@ fn invalid(path: &Path) -> io::Error {
     )
 }
 
+// Non-blocking exclusive lock for opportunistic background sweeps; returns
+// `Ok(None)` immediately when any build or launcher holds `patch-gc.lock`.
+#[allow(dead_code)]
+pub(crate) fn try_begin_exclusive(cache: &Path) -> io::Result<Option<File>> {
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(cache.join(LOCK))?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(error)) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+}
+
 // The publisher holds this guard until both the plan and the live feed
 // are published. Only its exclusive holder may collect.
+#[allow(dead_code)]
 pub(crate) fn begin(cache: &Path, collect: bool) -> io::Result<(File, bool)> {
     let file = File::options()
         .read(true)

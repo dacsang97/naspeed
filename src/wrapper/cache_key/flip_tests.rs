@@ -508,3 +508,11 @@ fn link_inputs_change_an_executable_key_and_the_checkout_does_not() {
         .unwrap();
     assert_ne!(lib, key);
 }
+
+#[test]
+fn cargo_primary_package_does_not_invalidate_workspace_library_key() {
+    let with_primary = KeyInputs::workspace("/work/a/repo", "target");
+    let mut without_primary = with_primary.clone();
+    without_primary.env.remove("CARGO_PRIMARY_PACKAGE");
+    assert_eq!(with_primary.key().unwrap(), without_primary.key().unwrap());
+}
