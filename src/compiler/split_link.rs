@@ -256,7 +256,7 @@ fn bundle(config: &Config) -> io::Result<Option<(PathBuf, bool)>> {
             "--crate-name",
             NAME,
             "-Cprefer-dynamic",
-            "-Csplit-debuginfo=off",
+            "-Cdebuginfo=0",
             "-Crpath",
             "-o",
         ])

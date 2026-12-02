@@ -50,9 +50,10 @@ impl DevLoop {
                 continue;
             }
             let previous_binary = self.toolchain.final_binary_path(bin, &binary);
-            let was_running = slot.pid().is_some();
+            let running_pid = slot.pid();
+            let was_running = running_pid.is_some();
             if slot.settings.live.is_some()
-                && was_running
+                && let Some(pid) = running_pid
                 && !slot.live_rejected.swap(false, std::sync::atomic::Ordering::Relaxed)
             {
                 // The demand build already published this generation's patch
@@ -60,6 +61,8 @@ impl DevLoop {
                 // it in place when the base and slot layout still match. A
                 // previously rejected patch means stale code is serving, so
                 // that build restarts instead.
+                self.bus
+                    .status(bin.clone(), AppState::Running { pid });
                 status_line::ok(
                     &self.bus,
                     format!(

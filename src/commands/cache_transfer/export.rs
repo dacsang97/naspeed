@@ -18,7 +18,6 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
-use rusqlite::params;
 
 use super::{LAST_USED_FILE, hex_stem, temp_sibling, walk_files, write_atomic};
 use crate::config::{CowMode, ExportExecutables};
@@ -96,23 +95,37 @@ fn is_executable(store: &Store, entry: &Entry) -> bool {
 fn entries_by_recency(store: &Store) -> Result<Vec<Candidate>> {
     let mut conn = usage_log::open_index(&store.root)?;
     usage_log::merge(&store.root, &mut conn)?;
+    // Load all indexed `last_used` timestamps in one query instead of N queries.
+    let mut indexed_last_used: HashMap<String, i64> = HashMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT key, last_used FROM entries")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in rows.flatten() {
+            indexed_last_used.insert(row.0, row.1);
+        }
+    }
+    let mut exec_by_tier1: HashMap<String, bool> = HashMap::new();
     let mut files = Vec::new();
     walk_files(&store.entries_dir(), &mut files);
     let mut out = Vec::new();
     for path in files {
         let Some(key) = hex_stem(&path) else { continue };
-        let Some(entry) = store.read_entry(&key) else {
+        let Ok(json) = std::fs::read(&path) else {
             continue;
         };
-        let json = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-        let last_used: i64 = conn
-            .query_row(
-                "SELECT last_used FROM entries WHERE key = ?1",
-                params![key],
-                |r| r.get(0),
-            )
+        let Ok(entry) = serde_json::from_slice::<Entry>(&json) else {
+            continue;
+        };
+        if entry.version != crate::store::ENTRY_VERSION || entry.key != key {
+            continue;
+        }
+        let last_used = indexed_last_used
+            .get(&key)
+            .copied()
             .unwrap_or(entry.created as i64);
-        let executable = is_executable(store, &entry);
+        let executable = *exec_by_tier1
+            .entry(entry.tier1.clone())
+            .or_insert_with(|| is_executable(store, &entry));
         out.push(Candidate {
             entry,
             json,
@@ -297,7 +310,7 @@ fn prune(dir: &Path, keep: &HashSet<PathBuf>) -> usize {
 /// names remain validated; writer temp files are ignored. Returns
 /// `(selected bytes, bytes actually written, test results, pruned)`.
 fn mirror_small_caches(store: &Store, out: &Store, cap: u64) -> Result<(u64, u64, usize, usize)> {
-    let mut candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut candidates: Vec<(PathBuf, PathBuf, std::time::SystemTime, u64)> = Vec::new();
     let mut memo = Vec::new();
     walk_files(&store.memo_dir(), &mut memo);
     for src in memo {
@@ -310,28 +323,32 @@ fn mirror_small_caches(store: &Store, out: &Store, cap: u64) -> Result<(u64, u64
         {
             continue;
         }
-        candidates.push((src, out.memo_dir().join(rel)));
+        let meta = std::fs::metadata(&src).ok();
+        let mtime = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let size = meta.map_or(u64::MAX, |m| m.len());
+        candidates.push((src, out.memo_dir().join(rel), mtime, size));
     }
     let mut tests = Vec::new();
     walk_files(&store.tests_dir(), &mut tests);
     for src in tests {
         let Some(key) = hex_stem(&src) else { continue };
-        candidates.push((src, out.test_result_path(&key)));
+        let meta = std::fs::metadata(&src).ok();
+        let mtime = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let size = meta.map_or(u64::MAX, |m| m.len());
+        candidates.push((src, out.test_result_path(&key), mtime, size));
     }
-    candidates.sort_by(|(a, _), (b, _)| {
-        let modified = |p: &Path| {
-            std::fs::metadata(p)
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::UNIX_EPOCH)
-        };
-        modified(b).cmp(&modified(a)).then_with(|| a.cmp(b))
-    });
+    candidates.sort_by(|(a, _, am, _), (b, _, bm, _)| bm.cmp(am).then_with(|| a.cmp(b)));
     let mut used = 0u64;
     let mut written = 0u64;
     let mut keep = HashSet::new();
     let mut test_results = 0;
-    for (src, dst) in candidates {
-        let size = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(u64::MAX);
+    for (src, dst, _, size) in candidates {
         if cap == 0 || size > cap.saturating_sub(used) {
             continue;
         }

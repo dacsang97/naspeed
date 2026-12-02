@@ -63,7 +63,8 @@ pub fn encoder<R: Read>(
     size: u64,
     level: i32,
 ) -> io::Result<zstd::stream::read::Encoder<'static, BufReader<R>>> {
-    let mut enc = zstd::stream::read::Encoder::new(reader, level)?;
+    let mut enc =
+        zstd::stream::read::Encoder::with_buffer(BufReader::with_capacity(BUF_BYTES, reader), level)?;
     enc.include_contentsize(true)?;
     enc.set_pledged_src_size(Some(size))?;
     // blake3 of the decompressed bytes is the integrity check.
@@ -75,7 +76,9 @@ pub fn encoder<R: Read>(
 pub fn decoder<R: Read>(
     reader: R,
 ) -> io::Result<zstd::stream::read::Decoder<'static, BufReader<R>>> {
-    let mut dec = zstd::stream::read::Decoder::new(reader)?.single_frame();
+    let mut dec =
+        zstd::stream::read::Decoder::with_buffer(BufReader::with_capacity(BUF_BYTES, reader))?
+            .single_frame();
     dec.window_log_max(WINDOW_LOG_MAX)?;
     Ok(dec)
 }
@@ -107,15 +110,20 @@ pub fn compress_file(
     size: u64,
     level: i32,
 ) -> io::Result<bool> {
+    if size < MIN_COMPRESS_BYTES {
+        return Ok(false);
+    }
     let mut file = File::open(src)?;
-    if !worth_compressing(&mut file, size)? {
+    // Only run the fast level-1 sample pass for files larger than SAMPLE_BYTES;
+    // smaller files compress in one single pass instead of compressing twice.
+    if size > SAMPLE_BYTES as u64 && !worth_compressing(&mut file, size)? {
         return Ok(false);
     }
     let mut out = std::io::BufWriter::with_capacity(BUF_BYTES, File::create(dst)?);
     let mut enc = encoder(file, size, level)?;
     let written = std::io::copy(&mut enc, &mut out)?;
     out.flush()?;
-    // The sample said yes but the whole object barely shrank.
+    // The sample said yes (or file was small) but the whole object barely shrank.
     if written as f64 >= size as f64 * 0.95 {
         drop(out);
         let _ = std::fs::remove_file(dst);

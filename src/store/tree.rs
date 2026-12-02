@@ -305,13 +305,28 @@ pub fn read_verified(store: &Store, digest: &str) -> Option<Tree> {
     if validate_paths(&paths).is_err() {
         return None;
     }
-    for e in &tree.entries {
-        if e.kind == EntryKind::Symlink {
-            continue;
-        }
-        if !super::action_cache::verify_object(store, &e.digest, e.size) {
-            return None;
-        }
+    let files: Vec<&TreeEntry> = tree
+        .entries
+        .iter()
+        .filter(|e| e.kind != EntryKind::Symlink)
+        .collect();
+    let ok = if files.len() > 1 {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = files
+                .iter()
+                .map(|e| s.spawn(move || super::action_cache::verify_object(store, &e.digest, e.size)))
+                .collect();
+            handles
+                .into_iter()
+                .all(|h| h.join().unwrap_or(false))
+        })
+    } else {
+        files
+            .iter()
+            .all(|e| super::action_cache::verify_object(store, &e.digest, e.size))
+    };
+    if !ok {
+        return None;
     }
     Some(tree)
 }

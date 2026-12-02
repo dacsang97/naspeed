@@ -593,7 +593,11 @@ pub fn link_files(cmd: &[String], scope: &LinkScope) -> Vec<PathBuf> {
         .flatten()
         .flat_map(variants)
         .collect();
-    let keep = |p: &Path| -> bool {
+    // Cache `parent -> is_own_dir` so canonicalize() runs once per unique dir
+    // instead of 600+ times for the same `deps/` directory.
+    let mut own_parent_cache: std::collections::HashMap<PathBuf, bool> =
+        std::collections::HashMap::new();
+    let mut keep = |p: &Path| -> bool {
         if !p.is_absolute() || !std::fs::metadata(p).is_ok_and(|m| m.is_file()) {
             return false;
         }
@@ -601,8 +605,12 @@ pub fn link_files(cmd: &[String], scope: &LinkScope) -> Vec<PathBuf> {
             return false;
         }
         let own = p.parent().is_some_and(|parent| {
-            let parent_variants = variants(parent);
-            own_dirs.iter().any(|d| parent_variants.contains(d))
+            *own_parent_cache
+                .entry(parent.to_path_buf())
+                .or_insert_with(|| {
+                    let parent_variants = variants(parent);
+                    own_dirs.iter().any(|d| parent_variants.contains(d))
+                })
         }) && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
             n == scope.stem
                 || n.strip_prefix(scope.stem)
@@ -712,6 +720,8 @@ fn candidates(arg: &str) -> Vec<&str> {
 /// with their old mtime, so only the command says which ones belong to it.
 pub fn own_objects(cmd: &[String], scope: &LinkScope) -> Vec<PathBuf> {
     let own_dirs = variants(scope.out_dir);
+    let mut own_parent_cache: std::collections::HashMap<PathBuf, bool> =
+        std::collections::HashMap::new();
     let mut out: Vec<PathBuf> = cmd
         .iter()
         .skip(1)
@@ -723,8 +733,12 @@ pub fn own_objects(cmd: &[String], scope: &LinkScope) -> Vec<PathBuf> {
                     .and_then(|n| n.strip_prefix(scope.stem))
                     .is_some_and(|rest| rest.starts_with('.'))
                 && p.parent().is_some_and(|parent| {
-                    let parent_variants = variants(parent);
-                    own_dirs.iter().any(|d| parent_variants.contains(d))
+                    *own_parent_cache
+                        .entry(parent.to_path_buf())
+                        .or_insert_with(|| {
+                            let parent_variants = variants(parent);
+                            own_dirs.iter().any(|d| parent_variants.contains(d))
+                        })
                 })
                 && std::fs::metadata(p).is_ok_and(|m| m.is_file())
         })

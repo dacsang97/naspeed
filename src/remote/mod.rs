@@ -117,25 +117,30 @@ pub fn validate_entry(entry: &Entry, key: &str, tier1: Option<&str>) -> Result<(
 /// library/object paths outside `/dev`, `/proc` and `/sys`
 /// (`link_inputs::check_shared_link_dep`).
 pub fn validate_manifest(manifest: &Manifest) -> Result<()> {
-    if manifest.env_deps.len() > MAX_MANIFEST_DEPS {
-        bail!("manifest lists {} deps", manifest.env_deps.len());
+    if manifest.variants.len() >= crate::store::MAX_MANIFEST_VARIANTS {
+        bail!("manifest lists {} variants", manifest.variants.len());
     }
-    for dep in &manifest.env_deps {
-        if let Some(encoded) = dep.strip_prefix(LINK_DEP) {
-            check_shared_link_dep(encoded)
-                .map_err(|why| anyhow::anyhow!("manifest names link input {why}"))?;
-            continue;
+    for deps in manifest.all_env_deps() {
+        if deps.len() > MAX_MANIFEST_DEPS {
+            bail!("manifest lists {} deps", deps.len());
         }
-        let Some(path) = dep.strip_prefix(FILE_DEP) else {
-            continue;
-        };
-        let rel = [PROFILE_TOKEN, CARGO_HOME_TOKEN, WORKSPACE_TOKEN]
-            .iter()
-            .find_map(|t| path.strip_prefix(t))
-            .map(|r| r.trim_start_matches('/'))
-            .unwrap_or(path);
-        if !is_inside(rel) {
-            bail!("manifest names file {path:?} outside the build");
+        for dep in deps {
+            if let Some(encoded) = dep.strip_prefix(LINK_DEP) {
+                check_shared_link_dep(encoded)
+                    .map_err(|why| anyhow::anyhow!("manifest names link input {why}"))?;
+                continue;
+            }
+            let Some(path) = dep.strip_prefix(FILE_DEP) else {
+                continue;
+            };
+            let rel = [PROFILE_TOKEN, CARGO_HOME_TOKEN, WORKSPACE_TOKEN]
+                .iter()
+                .find_map(|t| path.strip_prefix(t))
+                .map(|r| r.trim_start_matches('/'))
+                .unwrap_or(path);
+            if !is_inside(rel) {
+                bail!("manifest names file {path:?} outside the build");
+            }
         }
     }
     Ok(())
@@ -197,32 +202,24 @@ mod tests {
 
     #[test]
     fn manifest_file_deps_stay_inside_the_build() {
-        let ok = Manifest {
-            env_deps: vec![
-                "CARGO_PKG_NAME".into(),
-                "file:src/lib.rs".into(),
-                format!("file:{CARGO_HOME_TOKEN}/registry/src/x/lib.rs"),
-                format!("file:{PROFILE_TOKEN}/build/x/out/gen.rs"),
-            ],
-        };
+        let ok = Manifest::new(vec![
+            "CARGO_PKG_NAME".into(),
+            "file:src/lib.rs".into(),
+            format!("file:{CARGO_HOME_TOKEN}/registry/src/x/lib.rs"),
+            format!("file:{PROFILE_TOKEN}/build/x/out/gen.rs"),
+        ]);
         validate_manifest(&ok).unwrap();
         for bad in ["file:/", "file:../../etc/passwd", "file:/etc/passwd"] {
-            let m = Manifest {
-                env_deps: vec![bad.into()],
-            };
+            let m = Manifest::new(vec![bad.into()]);
             assert!(validate_manifest(&m).is_err(), "{bad}");
         }
-        let m = Manifest {
-            env_deps: vec![format!("file:{WORKSPACE_TOKEN}/../x")],
-        };
+        let m = Manifest::new(vec![format!("file:{WORKSPACE_TOKEN}/../x")]);
         assert!(validate_manifest(&m).is_err());
     }
 
     #[test]
     fn manifest_link_inputs_stay_inside_or_name_libraries() {
-        let link = |p: &str| Manifest {
-            env_deps: vec![format!("{LINK_DEP}{p}")],
-        };
+        let link = |p: &str| Manifest::new(vec![format!("{LINK_DEP}{p}")]);
         for ok in [
             format!("{PROFILE_TOKEN}/deps/liba-1.rlib"),
             format!("{PROFILE_TOKEN}/build/z-1/out/libz.a"),

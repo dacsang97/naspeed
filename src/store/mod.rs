@@ -95,9 +95,51 @@ impl Entry {
     }
 }
 
+/// Maximum distinct `env_deps` variants kept per tier-1 manifest (so switching
+/// branches/worktrees with different `mod`/`include!` file sets doesn't clobber
+/// the other branch's manifest).
+pub const MAX_MANIFEST_VARIANTS: usize = 8;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Manifest {
     pub env_deps: Vec<String>,
+    /// Previous distinct `env_deps` sets observed under this tier-1 key,
+    /// newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<Vec<String>>,
+}
+
+impl Manifest {
+    pub fn new(env_deps: Vec<String>) -> Self {
+        Manifest {
+            env_deps,
+            variants: Vec::new(),
+        }
+    }
+
+    /// Iterate every recorded `env_deps` set (newest primary set first, then
+    /// historical variants).
+    pub fn all_env_deps(&self) -> impl Iterator<Item = &[String]> {
+        std::iter::once(self.env_deps.as_slice())
+            .chain(self.variants.iter().map(Vec::as_slice))
+    }
+
+    /// Merge `previous`'s `env_deps` sets behind `self.env_deps`, keeping up
+    /// to `MAX_MANIFEST_VARIANTS` total distinct sets.
+    pub fn merge_previous(&mut self, previous: &Manifest) {
+        for prev in previous.all_env_deps() {
+            if prev.is_empty() || prev == self.env_deps.as_slice() {
+                continue;
+            }
+            if self.variants.iter().any(|v| v.as_slice() == prev) {
+                continue;
+            }
+            if self.variants.len() + 1 >= MAX_MANIFEST_VARIANTS {
+                break;
+            }
+            self.variants.push(prev.to_vec());
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -296,7 +338,11 @@ impl Store {
     }
 
     pub fn write_manifest(&self, tier1: &str, manifest: &Manifest) -> Result<()> {
-        let bytes = serde_json::to_vec(manifest)?;
+        let mut merged = manifest.clone();
+        if let Some(prev) = self.read_manifest(tier1) {
+            merged.merge_previous(&prev);
+        }
+        let bytes = serde_json::to_vec(&merged)?;
         write_atomic(&self.manifest_path(tier1), &bytes, &self.tmp_dir())?;
         Ok(())
     }

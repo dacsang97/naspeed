@@ -250,25 +250,28 @@ impl Job<'_> {
         } else {
             self.store.read_manifest(&self.tier1)?
         };
-        let key = cache_key::tier2(
-            &self.tier1,
-            &manifest.env_deps,
-            &self.env,
-            &self.placeholders,
-            &self.cwd,
-        );
         let restore_started = Instant::now();
-        let entry = if self.rust_action_cache {
-            rust::read(
-                &self.store,
+        let (key, entry) = manifest.all_env_deps().find_map(|deps| {
+            let key = cache_key::tier2(
                 &self.tier1,
-                &key,
-                &self.cacheable.output_stem,
-                self.crate_name,
-            )?
-        } else {
-            self.store.read_entry(&key)?
-        };
+                deps,
+                &self.env,
+                &self.placeholders,
+                &self.cwd,
+            );
+            let entry = if self.rust_action_cache {
+                rust::read(
+                    &self.store,
+                    &self.tier1,
+                    &key,
+                    &self.cacheable.output_stem,
+                    self.crate_name,
+                )?
+            } else {
+                self.store.read_entry(&key)?
+            };
+            Some((key, entry))
+        })?;
         match self.restore(&entry.outputs, entry.dep_info.as_ref(), false) {
             Ok(()) => {}
             Err(e) => {
@@ -824,7 +827,7 @@ impl Job<'_> {
             dirs: Vec::new(),
             compile_ms,
         };
-        let manifest = Manifest { env_deps };
+        let manifest = Manifest::new(env_deps);
         if self.rust_action_cache {
             rust::publish(&self.store, &entry, &manifest)?;
             if self.settings.cow_mode == CowMode::Hardlink {

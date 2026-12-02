@@ -60,9 +60,53 @@ impl DevLoop {
             self.untested.extend(tests.cancel());
         }
         self.untested.extend(rust.iter().cloned());
-        for slot in self.apps.values() {
-            self.bus
-                .status(slot.settings.bin.clone(), AppState::Building);
+        if !initial
+            && rust.iter().any(|p| {
+                matches!(
+                    p.file_name().and_then(|n| n.to_str()),
+                    Some("Cargo.toml" | "Cargo.lock")
+                )
+            })
+            && let Err(err) = self.toolchain.reload_cargo()
+        {
+            status_line::warn(&self.bus, format!("cargo graph reload skipped: {err:#}"));
+        }
+        let mut affected: BTreeSet<String> = if initial {
+            self.apps.keys().cloned().collect()
+        } else {
+            let graph = self.toolchain.cargo_graph().expect("cargo graph");
+            affected_bins(graph, &self.settings.apps, &rust, &other)
+        };
+        affected.extend(
+            self.apps
+                .iter()
+                .filter(|(_, slot)| slot.binary.is_none())
+                .map(|(bin, _)| bin.clone()),
+        );
+        if !initial && affected.is_empty() {
+            status_line::info(
+                &self.bus,
+                format!("{} changed: no running apps affected", self.describe(&rust)),
+            );
+            self.cycle_done(true, started, 0);
+            if self.settings.test && !self.untested.is_empty() {
+                let paths = std::mem::take(&mut self.untested);
+                let scope = affected_tests::test_scope(
+                    self.toolchain.cargo_graph().expect("cargo graph"),
+                    &paths,
+                );
+                self.tests = Some(TestRun::start(
+                    &self.settings.root,
+                    self.toolchain.cargo_project(),
+                    scope,
+                    paths,
+                    self.bus.clone(),
+                )?);
+            }
+            return Ok(());
+        }
+        for bin in &affected {
+            self.bus.status(bin.clone(), AppState::Building);
         }
         // No separate `cargo check` pass, at startup or after an edit: the
         // check covered exactly the packages and bins the build compiles, so
@@ -70,11 +114,9 @@ impl DevLoop {
         // progress), while a check first made startup compile every
         // dependency twice (metadata, then code) before anything could run.
         // A failed build keeps tests from starting, as the check did.
-        let bin_names = self
-            .settings
-            .apps
+        let bin_names = affected
             .iter()
-            .map(|app| app.bin.as_str())
+            .map(String::as_str)
             .collect::<Vec<_>>()
             .join(", ");
         status_line::info(
@@ -90,6 +132,7 @@ impl DevLoop {
         // running process flips its own dispatch table — no build, no
         // restart. Any drift outside that scope falls through to cargo.
         if !initial && self.try_live_patch(&rust, &other) {
+            self.restore_app_statuses();
             self.cycle_done(true, started, 0);
             if self.settings.test && !self.untested.is_empty() {
                 let paths = std::mem::take(&mut self.untested);
@@ -99,6 +142,7 @@ impl DevLoop {
                 );
                 self.tests = Some(TestRun::start(
                     &self.settings.root,
+                    self.toolchain.cargo_project(),
                     scope,
                     paths,
                     self.bus.clone(),
@@ -106,7 +150,7 @@ impl DevLoop {
             }
             return Ok(());
         }
-        let args = self.cargo_build_args();
+        let args = self.cargo_build_args_for(&affected);
         let build = self.cargo(&args, pending)?;
         if build.interrupted {
             return Ok(());
@@ -118,18 +162,6 @@ impl DevLoop {
             return Ok(());
         }
         self.update_cargo_binaries(&build);
-        let graph = self.toolchain.cargo_graph().expect("cargo graph");
-        let mut affected = if initial {
-            self.apps.keys().cloned().collect()
-        } else {
-            affected_bins(graph, &self.settings.apps, &rust, &other)
-        };
-        affected.extend(
-            self.apps
-                .iter()
-                .filter(|(_, slot)| slot.binary.is_none())
-                .map(|(bin, _)| bin.clone()),
-        );
         self.restart(&affected, started)?;
         self.cycle_done(true, started, 0);
         if self.settings.test && !self.untested.is_empty() {
@@ -140,6 +172,7 @@ impl DevLoop {
             );
             self.tests = Some(TestRun::start(
                 &self.settings.root,
+                self.toolchain.cargo_project(),
                 scope,
                 paths,
                 self.bus.clone(),
@@ -368,17 +401,22 @@ impl DevLoop {
     /// apply cleanly. Returns true when the running process picked up the
     /// new bodies and the build can be skipped entirely.
     fn try_live_patch(&self, rust: &BTreeSet<PathBuf>, other: &BTreeSet<PathBuf>) -> bool {
-        if !other.is_empty() {
+        if !other.is_empty() || rust.is_empty() {
             return false;
         }
         let Some(app) = self.settings.apps.iter().find(|app| app.live.is_some()) else {
             return false;
         };
+        // Only patch live when the app process is actually running (if it
+        // crashed, we must fall through to build + restart).
+        if self.apps.get(&app.bin).and_then(|s| s.pid()).is_none() {
+            return false;
+        }
         let graph = self.toolchain.cargo_graph().expect("cargo graph");
-        if rust
-            .iter()
-            .any(|path| graph.member_for_path(path).map(|m| m.name.as_str()) != Some(app.owner.as_str()))
-        {
+        if rust.iter().any(|path| {
+            path.extension().and_then(|e| e.to_str()) != Some("rs")
+                || graph.member_for_path(path).map(|m| m.name.as_str()) != Some(app.owner.as_str())
+        }) {
             return false;
         }
         let target_dir = graph.target_dir.join("debug").join("deps");
@@ -397,25 +435,23 @@ impl DevLoop {
         }
     }
 
-    fn cargo_build_args(&self) -> Vec<String> {
+    fn cargo_build_args_for(&self, affected: &BTreeSet<String>) -> Vec<String> {
         let mut args = vec!["build".to_string(), message_format().to_string()];
-        let owners: BTreeSet<&str> = self
-            .settings
-            .apps
-            .iter()
-            .map(|app| app.owner.as_str())
-            .collect();
+        let mut owners: BTreeSet<&str> = BTreeSet::new();
+        let mut bins: Vec<&str> = Vec::new();
+        for app in &self.settings.apps {
+            if affected.contains(&app.bin) {
+                owners.insert(app.owner.as_str());
+                bins.push(app.bin.as_str());
+            }
+        }
         for owner in owners {
             args.extend(["-p".into(), owner.into()]);
         }
-        self.append_cargo_bins(&mut args);
-        args
-    }
-
-    fn append_cargo_bins(&self, args: &mut Vec<String>) {
-        for app in &self.settings.apps {
-            args.extend(["--bin".into(), app.bin.clone()]);
+        for bin in bins {
+            args.extend(["--bin".into(), bin.into()]);
         }
+        args
     }
 
     fn cargo(&self, args: &[String], pending: &mut BTreeSet<PathBuf>) -> Result<CargoOutcome> {

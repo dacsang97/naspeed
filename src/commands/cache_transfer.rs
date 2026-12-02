@@ -199,7 +199,7 @@ fn export_aux_caches(
     transfer: &Path,
     cap: u64,
 ) -> Result<BTreeMap<&'static str, AuxReport>> {
-    let mut files: Vec<(&'static str, PathBuf, PathBuf)> = Vec::new();
+    let mut files: Vec<(&'static str, PathBuf, PathBuf, std::time::SystemTime, u64)> = Vec::new();
     for rel in AUX_CACHE_DIRS {
         let source = store.join(rel);
         let mut found = Vec::new();
@@ -209,30 +209,31 @@ fn export_aux_caches(
                 .strip_prefix(&source)
                 .context("relative auxiliary cache path")?
                 .to_path_buf();
-            files.push((rel, src, PathBuf::from(rel).join(suffix)));
+            let meta = std::fs::metadata(&src).ok();
+            let mtime = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            let size = meta.map_or(u64::MAX, |m| m.len());
+            files.push((rel, src, PathBuf::from(rel).join(suffix), mtime, size));
         }
     }
-    files.sort_by(|(_, a, ar), (_, b, br)| {
-        let modified = |p: &Path| {
-            std::fs::metadata(p)
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::UNIX_EPOCH)
-        };
-        modified(b).cmp(&modified(a)).then_with(|| ar.cmp(br))
-    });
+    files.sort_by(|(_, _, ar, am, _), (_, _, br, bm, _)| bm.cmp(am).then_with(|| ar.cmp(br)));
     let mut used = 0u64;
     let mut keep = std::collections::BTreeSet::new();
     let mut reports: BTreeMap<&'static str, AuxReport> = BTreeMap::new();
-    for (family, src, rel) in files {
-        let size = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(u64::MAX);
+    for (family, src, rel, mtime, size) in files {
         if cap == 0 || size > cap.saturating_sub(used) {
             continue;
         }
         let dst = transfer.join(&rel);
         let report = reports.entry(family).or_default();
-        if !std::fs::metadata(&dst).is_ok_and(|m| m.len() == size) {
+        let same = std::fs::metadata(&dst).is_ok_and(|m| {
+            m.len() == size && m.modified().ok().is_some_and(|dm| dm >= mtime)
+        });
+        if !same {
             let tmp = temp_sibling(&dst)?;
-            std::fs::copy(&src, &tmp)
+            crate::store::cow_copy::clone_or_copy(&src, &tmp, crate::config::CowMode::Auto)
                 .and_then(|_| std::fs::rename(&tmp, &dst))
                 .inspect_err(|_| {
                     let _ = std::fs::remove_file(&tmp);
@@ -280,7 +281,7 @@ fn import_aux_caches(transfer: &Path, store: &Path) -> Result<BTreeMap<&'static 
             // Through a temp file: an interrupted import never leaves a
             // truncated file under a name the Go cache would trust.
             let tmp = temp_sibling(&dst)?;
-            std::fs::copy(&src, &tmp)
+            crate::store::cow_copy::clone_or_copy(&src, &tmp, crate::config::CowMode::Auto)
                 .and_then(|_| std::fs::rename(&tmp, &dst))
                 .inspect_err(|_| {
                     let _ = std::fs::remove_file(&tmp);
@@ -355,7 +356,10 @@ fn hex_stem(path: &Path) -> Option<String> {
 /// Write `bytes` to `dst` through a temp file in `dst`'s dir, then rename.
 fn write_atomic(dst: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = temp_sibling(dst)?;
-    std::fs::write(&tmp, bytes).with_context(|| format!("write {}", tmp.display()))?;
+    if let Err(e) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("write {}", tmp.display()));
+    }
     std::fs::rename(&tmp, dst)
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp);
@@ -367,6 +371,7 @@ fn write_atomic(dst: &Path, bytes: &[u8]) -> Result<()> {
 /// atomic), creating the parent dir. Starts with `.` and ends in `.tmp` so
 /// the walkers never mistake it for a store file.
 fn temp_sibling(dst: &Path) -> Result<PathBuf> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let parent = dst
         .parent()
         .with_context(|| format!("{} has no parent", dst.display()))?;
@@ -379,7 +384,8 @@ fn temp_sibling(dst: &Path) -> Result<PathBuf> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    Ok(parent.join(format!(".{name}.{}.{nanos}.tmp", std::process::id())))
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(parent.join(format!(".{name}.{}.{nanos}.{seq}.tmp", std::process::id())))
 }
 
 /// `last_used.tsv` inside an export dir.

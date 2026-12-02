@@ -112,7 +112,7 @@ impl NativeLink {
             .canonicalize()?;
         let sdk = sdk()?;
         let target = tcx.sess.apple_deployment_target();
-        let version = sdk_version().unwrap_or_else(|| {
+        let version = sdk_version(&sdk).unwrap_or_else(|| {
             format!("{}.{}.{}", target.major, target.minor, target.patch)
         });
         Ok(Self {
@@ -294,11 +294,39 @@ impl NativeLink {
             let base = self
                 .publish_base(base_key, &work, &cache, &objects, archives, natives)
                 .map_err(|e| io::Error::other(format!("base {base_key}: {e}")))?;
-            let mut images = Vec::with_capacity(patches.len());
-            for (slot, key) in patches {
-                let image = self.publish_patch(slot, key, &work, &cache, &base)?;
-                images.push((slot, image));
-            }
+            // Patch dylibs only depend on `base` and are independent of one
+            // another; link them in parallel when multiple slots are rebuilt.
+            let images: Vec<(usize, PathBuf)> = if patches.len() > 1 {
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = patches
+                        .into_iter()
+                        .map(|(slot, key)| {
+                            let work = &work;
+                            let cache = &cache;
+                            let base = &base;
+                            s.spawn(move || {
+                                self.publish_patch(slot, key, work, cache, base)
+                                    .map(|image| (slot, image))
+                            })
+                        })
+                        .collect();
+                    let mut out = Vec::with_capacity(handles.len());
+                    for h in handles {
+                        let res = h
+                            .join()
+                            .map_err(|_| io::Error::other("patch link thread panicked"))??;
+                        out.push(res);
+                    }
+                    Ok::<_, io::Error>(out)
+                })?
+            } else {
+                let mut out = Vec::with_capacity(patches.len());
+                for (slot, key) in patches {
+                    let image = self.publish_patch(slot, key, &work, &cache, &base)?;
+                    out.push((slot, image));
+                }
+                out
+            };
             if super::demand_analysis::report() {
                 eprintln!(
                     "naspeed app patch link: {} ms",
@@ -580,7 +608,27 @@ fn sdk() -> io::Result<PathBuf> {
 }
 
 
-fn sdk_version() -> Option<String> {
+fn parse_sdk_settings_version(sdk: &Path) -> Option<String> {
+    let text = fs::read_to_string(sdk.join("SDKSettings.json")).ok()?;
+    let idx = text.find("\"Version\"")?;
+    let rest = &text[idx + "\"Version\"".len()..];
+    let colon = rest.find(':')?;
+    let after_colon = rest[colon + 1..].trim_start();
+    let quoted = after_colon.strip_prefix('"')?;
+    let end = quoted.find('"')?;
+    let version = &quoted[..end];
+    let mut parts = version.split('.');
+    let major: u64 = parts.next()?.parse().ok()?;
+    let minor: u64 = parts.next().unwrap_or("0").parse().ok()?;
+    Some(format!("{major}.{minor}.0"))
+}
+
+fn sdk_version(sdk: &Path) -> Option<String> {
+    // Reading `<sdk>/SDKSettings.json` directly avoids spawning `xcrun`
+    // (~50-100ms per build) and always matches `SDKROOT`.
+    if let Some(v) = parse_sdk_settings_version(sdk) {
+        return Some(v);
+    }
     let out = Command::new("/usr/bin/xcrun")
         .args(["--sdk", "macosx", "--show-sdk-version"])
         .output()

@@ -92,6 +92,11 @@ const EXTRA_ENV: &[&str] = &[
 pub trait Contents {
     fn source_tree(&self, root: &Path, kind: &SourceKind) -> Result<String>;
     fn extern_identity(&self, path: &Path) -> Result<String>;
+    /// Metadata-only identity for `.rlib` externs when this compile never
+    /// links dependency object files (`cargo check` or non-LTO `lib`/`rlib`).
+    fn extern_rmeta_identity(&self, path: &Path) -> Result<String> {
+        self.extern_identity(path)
+    }
     fn dir(&self, path: &Path) -> Result<String>;
     fn file(&self, path: &Path) -> Result<String>;
     /// What the crate's build script printed when cargo last ran it.
@@ -166,6 +171,11 @@ impl Contents for FsContents<'_> {
 
     fn extern_identity(&self, path: &Path) -> Result<String> {
         extern_identity::identity(path).with_context(|| format!("identity {}", path.display()))
+    }
+
+    fn extern_rmeta_identity(&self, path: &Path) -> Result<String> {
+        extern_identity::rmeta_identity(path)
+            .with_context(|| format!("rmeta identity {}", path.display()))
     }
 
     fn dir(&self, path: &Path) -> Result<String> {
@@ -392,10 +402,14 @@ fn tier1_inner(
         ),
     }
 
+    let use_rmeta_externs = can_use_rmeta_externs(ctx.inv, ctx.cacheable.kind);
     let mut externs = ctx.inv.externs.clone();
     externs.sort();
     for (name, path) in &externs {
         let identity = match path {
+            Some(path) if use_rmeta_externs => {
+                contents.extern_rmeta_identity(&ctx.cwd.join(path))?
+            }
             Some(path) => contents.extern_identity(&ctx.cwd.join(path))?,
             None => String::from("-"),
         };
@@ -597,6 +611,82 @@ pub fn tier2_traced(
     tier2_inner(tier1, deps, env, ph, cwd, true)
 }
 
+fn uses_lto(inv: &RustcInvocation) -> bool {
+    inv.tokens.iter().any(|t| {
+        t.flag == "-C"
+            && t.value.as_deref().and_then(|v| v.to_str()).is_some_and(|v| {
+                if v == "lto" || v == "linker-plugin-lto" {
+                    return true;
+                }
+                if let Some(val) = v.strip_prefix("lto=") {
+                    return !matches!(val, "off" | "no" | "n" | "false");
+                }
+                if let Some(val) = v.strip_prefix("linker-plugin-lto=") {
+                    return !matches!(val, "off" | "no" | "n" | "false");
+                }
+                false
+            })
+    })
+}
+
+/// True when rustc only reads `lib.rmeta` from `--extern *.rlib` dependencies
+/// (never their `.rcgu.o` object files): metadata-only `cargo check`, or
+/// non-LTO `lib`/`rlib` compilations.
+fn can_use_rmeta_externs(inv: &RustcInvocation, kind: UnitKind) -> bool {
+    let emits_link = inv.emit_kinds().any(|k| k == "link");
+    if !emits_link {
+        return true;
+    }
+    kind == UnitKind::Library
+        && !inv.crate_types.is_empty()
+        && inv.crate_types.iter().all(|t| t == "lib" || t == "rlib")
+        && !uses_lto(inv)
+}
+
+fn tier2_dep_value(dep: &str, env: &Env, ph: &Placeholders, cwd: &Path) -> (String, String) {
+    if let Some(path) = dep.strip_prefix(FILE_DEP) {
+        let full = cwd.join(ph.decode(path));
+        let content = match std::fs::metadata(&full) {
+            Ok(m) if m.is_dir() => hash_dir(&full, &[".git", "target"])
+                .map(|x| x.to_hex().to_string())
+                .unwrap_or_else(|_| "\0missing".into()),
+            Ok(_) => hash_file(&full)
+                .map(|x| x.to_hex().to_string())
+                .unwrap_or_else(|_| "\0missing".into()),
+            Err(_) => "\0missing".into(),
+        };
+        return (dep.to_owned(), content);
+    }
+    if let Some(path) = dep.strip_prefix(LINK_DEP) {
+        return (dep.to_owned(), link_inputs::link_dep_content(path, ph, cwd));
+    }
+    if let Some(encoded) = dep.strip_prefix(BAKED_PATH_DEP) {
+        return (dep.to_owned(), ph.decode(encoded));
+    }
+    if let Some(name) = dep.strip_prefix(PATH_ENV_DEP) {
+        let lookup = if cfg!(windows) {
+            name.to_uppercase()
+        } else {
+            name.to_owned()
+        };
+        return match env.get(lookup.as_str()) {
+            Some(value) => (dep.to_owned(), value.clone()),
+            None => (format!("env-dep-unset:{name}"), String::new()),
+        };
+    }
+    // Windows names are case-insensitive and `Env` keys are upper-cased
+    // there, while rustc records the name as the source spelled it.
+    let name = if cfg!(windows) {
+        dep.to_uppercase()
+    } else {
+        dep.to_owned()
+    };
+    match env.get(name.as_str()) {
+        Some(value) => (format!("env-dep:{dep}"), ph.encode(value)),
+        None => (format!("env-dep-unset:{dep}"), String::new()),
+    }
+}
+
 fn tier2_inner(
     tier1: &str,
     deps: &[String],
@@ -615,53 +705,46 @@ fn tier2_inner(
     };
     h.hash_only("version", KEY_VERSION);
     h.hash_only("tier1", tier1);
-    for dep in deps {
-        if let Some(path) = dep.strip_prefix(FILE_DEP) {
-            let full = cwd.join(ph.decode(path));
-            let content = match std::fs::metadata(&full) {
-                Ok(m) if m.is_dir() => hash_dir(&full, &[".git", "target"])
-                    .map(|x| x.to_hex().to_string())
-                    .unwrap_or_else(|_| "\0missing".into()),
-                Ok(_) => hash_file(&full)
-                    .map(|x| x.to_hex().to_string())
-                    .unwrap_or_else(|_| "\0missing".into()),
-                Err(_) => "\0missing".into(),
-            };
-            h.field(dep, &content);
-            continue;
-        }
-        if let Some(path) = dep.strip_prefix(LINK_DEP) {
-            h.field(dep, &link_inputs::link_dep_content(path, ph, cwd));
-            continue;
-        }
-        if let Some(encoded) = dep.strip_prefix(BAKED_PATH_DEP) {
-            h.field(dep, &ph.decode(encoded));
-            continue;
-        }
-        if let Some(name) = dep.strip_prefix(PATH_ENV_DEP) {
-            let lookup = if cfg!(windows) {
-                name.to_uppercase()
-            } else {
-                name.to_owned()
-            };
-            match env.get(lookup.as_str()) {
-                Some(value) => h.field(dep, value),
-                None => h.field(&format!("env-dep-unset:{name}"), ""),
+    // Hash large file/link dep lists (e.g. 300+ transitive rlibs on an
+    // executable or big workspace crate) in parallel while preserving exact
+    // sorted field order.
+    let io_deps = deps
+        .iter()
+        .filter(|d| d.starts_with(FILE_DEP) || d.starts_with(LINK_DEP))
+        .count();
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8);
+    if io_deps > 16 && threads > 1 {
+        let chunk_size = deps.len().div_ceil(threads);
+        let chunks: Vec<Vec<(String, String)>> = std::thread::scope(|s| {
+            let handles: Vec<_> = deps
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|dep| tier2_dep_value(dep, env, ph, cwd))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|j| j.join().unwrap_or_default())
+                .collect()
+        });
+        for chunk in chunks {
+            for (label, value) in chunk {
+                h.field(&label, &value);
             }
-            continue;
         }
-        // Windows names are case-insensitive and `Env` keys are upper-cased
-        // there, while rustc records the name as the source spelled it.
-        let name = if cfg!(windows) {
-            dep.to_uppercase()
-        } else {
-            dep.clone()
-        };
-        let (label, value) = match env.get(name.as_str()) {
-            Some(value) => (format!("env-dep:{dep}"), ph.encode(value)),
-            None => (format!("env-dep-unset:{dep}"), String::new()),
-        };
-        h.field(&label, &value);
+    } else {
+        for dep in deps {
+            let (label, value) = tier2_dep_value(dep, env, ph, cwd);
+            h.field(&label, &value);
+        }
     }
     h.finish()
 }

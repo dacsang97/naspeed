@@ -836,7 +836,7 @@ impl<'a> Run<'a> {
         entry.key = key.clone();
         self.store.write_entry(&entry)?;
         self.store
-            .write_manifest(&self.tier1, &Manifest { env_deps: inputs })?;
+            .write_manifest(&self.tier1, &Manifest::new(inputs))?;
         key_inputs::write(
             &self.store,
             &KeyRecord {

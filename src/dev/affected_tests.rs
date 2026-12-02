@@ -101,18 +101,28 @@ pub enum TestResult {
 impl TestRun {
     pub fn start(
         root: &Path,
+        project: Option<&crate::project::Project>,
         scope: Scope,
         paths: BTreeSet<PathBuf>,
         bus: super::log_bus::LogBus,
     ) -> Result<TestRun> {
         let description = scope.describe();
-        // Through the test cache (unchanged packages replay their last
-        // pass) unless the workspace cannot be loaded or opts out.
-        let (mut command, plan) = match crate::project::Project::load(root)
-            .and_then(|project| crate::testcache::cargo_test_command(&project, false, &[]))
+        // Reuse the DevLoop's already-loaded Project (avoiding a fresh `cargo
+        // metadata` subprocess on every save); fall back to loading if None.
+        let owned;
+        let resolved = match project {
+            Some(p) => Ok(p),
+            None => {
+                owned = crate::project::Project::load(root);
+                owned.as_ref()
+            }
+        };
+        let (mut command, plan) = match resolved
+            .ok()
+            .and_then(|p| crate::testcache::cargo_test_command(p, false, &[]).ok())
         {
-            Ok(pair) => pair,
-            Err(_) => {
+            Some(pair) => pair,
+            None => {
                 let mut command = cargo_command();
                 command.arg("test");
                 (command, None)

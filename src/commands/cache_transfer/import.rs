@@ -176,6 +176,9 @@ fn decompress_verified(from: &Path, tmp: &Path, hash: &str, size: u64) -> Result
 /// Clone (free on a CoW volume) or copy `from` into `tmp`, then hash the
 /// copy; false when it is not object `hash`.
 fn clone_verified(from: &Path, tmp: &Path, hash: &str, size: u64, mode: CowMode) -> Result<bool> {
+    if std::fs::metadata(from).map(|m| m.len()).unwrap_or(u64::MAX) != size {
+        return Ok(false);
+    }
     // Store objects must never share an inode with a file outside the store.
     let mode = match mode {
         CowMode::Hardlink => CowMode::Auto,
