@@ -21,21 +21,64 @@ use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
 
 use crate::config::Settings;
 use crate::jobserver::{self, RustcPermit};
 
 pub type Env = BTreeMap<String, String>;
 
+/// Captured diagnostics when `direct_build` runs inside `ns dev`'s TUI instead
+/// of writing straight to process stderr.
+#[derive(Debug, Default)]
+pub struct DiagnosticSink {
+    /// Rendered `error`-level compiler diagnostics (for `CargoOutcome.errors`).
+    pub errors: Mutex<Vec<String>>,
+    /// All rendered non-empty lines (warnings, notes, linker output, errors).
+    pub lines: Mutex<Vec<String>>,
+}
+
+impl DiagnosticSink {
+    pub fn push_rustc_line(&self, line: &str) {
+        let trimmed = line.trim();
+        if trimmed.starts_with('{')
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+        {
+            match val.get("$message_type").and_then(|v| v.as_str()) {
+                Some("artifact") | Some("future_incompat") => return,
+                _ => {
+                    let level = val.get("level").and_then(|v| v.as_str()).unwrap_or_default();
+                    let msg = val.get("message").and_then(|v| v.as_str()).unwrap_or_default();
+                    if let Some(rendered) = val.get("rendered").and_then(|v| v.as_str()) {
+                        if level.starts_with("error") && !msg.starts_with("aborting due to") {
+                            self.errors.lock().unwrap().push(rendered.to_owned());
+                        }
+                        self.lines.lock().unwrap().push(rendered.to_owned());
+                        return;
+                    }
+                    if val.get("$message_type").is_some() {
+                        return;
+                    }
+                }
+            }
+        }
+        if !trimmed.is_empty() {
+            self.lines.lock().unwrap().push(line.to_owned());
+        }
+    }
+}
+
 /// How a wrapper invocation forwards rustc's stderr to the caller.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum StderrMode {
     /// Forward raw bytes untouched (Cargo parses rustc's JSON messages).
     Raw,
-    /// Render rustc JSON diagnostic lines to human text and hide internal
-    /// `$message_type: "artifact"` notifications (used when `direct_build`
-    /// invokes rustc directly without Cargo).
+    /// Render rustc JSON diagnostic lines to human text on process stderr and
+    /// hide internal `$message_type: "artifact"` notifications.
     RenderRustcJson,
+    /// Render and collect rustc JSON diagnostics into a `DiagnosticSink`
+    /// without writing directly to process stderr (used by `ns dev`).
+    CaptureRustcJson(Arc<DiagnosticSink>),
 }
 
 /// Format one line of rustc stderr for human display when running without Cargo.
@@ -126,11 +169,15 @@ fn run_command_permitted(
     permit: Option<&RustcPermit>,
     stderr_mode: StderrMode,
 ) -> i32 {
-    if stderr_mode == StderrMode::RenderRustcJson {
+    if !matches!(stderr_mode, StderrMode::Raw) {
         cmd.stderr(Stdio::piped());
+    }
+    if matches!(stderr_mode, StderrMode::CaptureRustcJson(_)) {
+        cmd.stdout(Stdio::null());
     }
     let result = cmd.spawn().and_then(|mut child| {
         let err_thread = child.stderr.take().map(|stderr| {
+            let mode = stderr_mode.clone();
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(stderr);
                 let mut line = String::new();
@@ -138,13 +185,19 @@ fn run_command_permitted(
                     line.clear();
                     match reader.read_line(&mut line) {
                         Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            if let Some(rendered) = render_rustc_stderr_line(&line) {
-                                let mut out = std::io::stderr().lock();
-                                let _ = out.write_all(rendered.as_bytes());
-                                let _ = out.flush();
+                        Ok(_) => match &mode {
+                            StderrMode::Raw => {}
+                            StderrMode::RenderRustcJson => {
+                                if let Some(rendered) = render_rustc_stderr_line(&line) {
+                                    let mut out = std::io::stderr().lock();
+                                    let _ = out.write_all(rendered.as_bytes());
+                                    let _ = out.flush();
+                                }
                             }
-                        }
+                            StderrMode::CaptureRustcJson(sink) => {
+                                sink.push_rustc_line(&line);
+                            }
+                        },
                     }
                 }
             })
@@ -164,7 +217,14 @@ fn run_command_permitted(
     match result {
         Ok(status) => exit_code(status),
         Err(err) => {
-            eprintln!("naspeed: failed to run {}: {err}", program.display());
+            match &stderr_mode {
+                StderrMode::CaptureRustcJson(sink) => {
+                    let msg = format!("naspeed: failed to run {}: {err}", program.display());
+                    sink.errors.lock().unwrap().push(msg.clone());
+                    sink.lines.lock().unwrap().push(msg);
+                }
+                _ => eprintln!("naspeed: failed to run {}: {err}", program.display()),
+            }
             1
         }
     }
@@ -230,15 +290,39 @@ pub fn run_recorded(
     cwd: &Path,
     env: &Env,
 ) -> i32 {
+    run_recorded_with_mode(settings, program, args, cwd, env, StderrMode::RenderRustcJson)
+}
+
+/// Like `run_recorded`, routing rustc diagnostics into `sink` instead of
+/// process stderr (for `ns dev`'s TUI log bus).
+pub fn run_recorded_captured(
+    settings: &Settings,
+    program: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    env: &Env,
+    sink: Arc<DiagnosticSink>,
+) -> i32 {
+    run_recorded_with_mode(
+        settings,
+        program,
+        args,
+        cwd,
+        env,
+        StderrMode::CaptureRustcJson(sink),
+    )
+}
+
+fn run_recorded_with_mode(
+    settings: &Settings,
+    program: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    env: &Env,
+    stderr_mode: StderrMode,
+) -> i32 {
     if settings.disabled || is_probe_call(args) {
-        return run_permitted_in(
-            program,
-            args,
-            cwd,
-            env,
-            None,
-            StderrMode::RenderRustcJson,
-        );
+        return run_permitted_in(program, args, cwd, env, None, stderr_mode);
     }
     match execute::run_in(
         settings,
@@ -247,20 +331,13 @@ pub fn run_recorded(
         cwd.to_path_buf(),
         env.clone(),
         true,
-        StderrMode::RenderRustcJson,
+        stderr_mode.clone(),
     ) {
         Some(code) => code,
         None => {
             let permit = jobserver::acquire(settings, args);
             tracing::debug!("rustc start");
-            let code = run_permitted_in(
-                program,
-                args,
-                cwd,
-                env,
-                Some(&permit),
-                StderrMode::RenderRustcJson,
-            );
+            let code = run_permitted_in(program, args, cwd, env, Some(&permit), stderr_mode);
             tracing::debug!("rustc end");
             code
         }

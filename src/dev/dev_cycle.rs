@@ -151,7 +151,27 @@ impl DevLoop {
             return Ok(());
         }
         let args = self.cargo_build_args_for(&affected);
-        let build = self.cargo(&args, pending)?;
+        let live = self
+            .settings
+            .apps
+            .iter()
+            .find_map(|app| app.live.as_deref());
+        let driver = super::cargo_runner::dev_driver();
+        // Tier 2 (after live `ns patch`): Zero-Cargo in-process DAG rebuild.
+        // Skips Cargo startup/fingerprinting on `.rs` edits while still using
+        // `naspeed-rustc-demand` or CAS `rustc`; falls back to Cargo on
+        // cold startup, manifest/lockfile/`build.rs` changes, or unrecorded units.
+        let build = if let Some(direct) = crate::engine::direct_build::try_dev_build(
+            &self.settings.root,
+            &args,
+            live,
+            driver.as_deref(),
+            &self.bus,
+        )? {
+            direct
+        } else {
+            self.cargo(&args, pending)?
+        };
         if build.interrupted {
             return Ok(());
         }

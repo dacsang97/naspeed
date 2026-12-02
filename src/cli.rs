@@ -34,6 +34,7 @@ const SUBCOMMANDS: &[&str] = &[
     "update",
     "__test-run",
     "__warm-incremental",
+    "__store-executable",
 ];
 
 /// Name of the front-end symlink `setup` installs next to the binary.
@@ -164,6 +165,9 @@ pub enum SharedCommand {
     /// Opportunistic sweep+dedup of one profile dir (spawned by the wrapper).
     #[command(name = "__sweep-target", hide = true)]
     SweepTarget(SweepTargetArgs),
+    /// Background CAS ingest for a CoW-staged executable (spawned by direct_build).
+    #[command(name = "__store-executable", hide = true)]
+    StoreExecutable(StoreExecutableArgs),
 }
 
 #[derive(Debug, Args)]
@@ -309,6 +313,12 @@ pub struct SweepTargetArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct StoreExecutableArgs {
+    /// Path to the serialized async executable store job JSON.
+    pub job: PathBuf,
+}
+
+#[derive(Debug, Args)]
 pub struct LinkArgs {
     pub triple: String,
     /// `cc`, `c++`, `ar` or `ld`.
@@ -385,6 +395,9 @@ pub fn run(args: Vec<OsString>) -> Result<u8> {
             Ok(0)
         }
         SharedCommand::SweepTarget(a) => crate::commands::sweep_target::run(&a.profile_dir),
+        SharedCommand::StoreExecutable(a) => {
+            Ok(crate::wrapper::execute::run_async_executable_store(&a.job))
+        }
     }
 }
 
@@ -450,6 +463,13 @@ fn forward_cargo(verb: &str, args: ForwardCargoArgs, separator: bool) -> Result<
                 std::env::var("NASPEED_LAZY_APP_PATCH").is_ok_and(|value| !value.is_empty()),
                 "ns build --lazy-ir requires nonempty NASPEED_LAZY_APP_PATCH"
             );
+            // Zero-Cargo + Zero-rustc fast path: if only selector bodies changed
+            // and `nasc` can compile them against the last published live plan,
+            // `ns patch` finishes in tens of milliseconds without Cargo or rustc.
+            let remaining: Vec<OsString> = forwarded.clone().collect();
+            if try_lazy_fast_patch(&remaining) {
+                return Ok(0);
+            }
         }
         let driver = driver.with_file_name("naspeed-rustc-demand");
         anyhow::ensure!(
@@ -496,6 +516,68 @@ fn forward_cargo(verb: &str, args: ForwardCargoArgs, separator: bool) -> Result<
         let status = cmd.status().with_context(|| format!("run cargo {verb}"))?;
         Ok(crate::wrapper::exit_code(status).clamp(0, 255) as u8)
     }
+}
+
+fn try_lazy_fast_patch(args: &[OsString]) -> bool {
+    if std::env::var("NASPEED_NO_FAST_PATCH")
+        .ok()
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+    {
+        return false;
+    }
+    let mut bin: Option<String> = None;
+    let mut target_dir: Option<PathBuf> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let Some(s) = arg.to_str() else {
+            return false;
+        };
+        match s {
+            "--bin" => {
+                let Some(v) = iter.next().and_then(|v| v.to_str()) else {
+                    return false;
+                };
+                bin = Some(v.to_owned());
+            }
+            "--target-dir" => {
+                let Some(v) = iter.next() else {
+                    return false;
+                };
+                target_dir = Some(PathBuf::from(v).join("debug").join("deps"));
+            }
+            "-p" | "--package" => {
+                // Skip package value; fast_patch locates the live plan by `--bin`.
+                if iter.next().is_none() {
+                    return false;
+                }
+            }
+            "--offline" | "--locked" | "--frozen" | "-q" | "--quiet" => {}
+            other if other.starts_with("--bin=") => {
+                bin = Some(other["--bin=".len()..].to_owned());
+            }
+            other if other.starts_with("--target-dir=") => {
+                target_dir = Some(
+                    PathBuf::from(&other["--target-dir=".len()..])
+                        .join("debug")
+                        .join("deps"),
+                );
+            }
+            other if other.starts_with("--package=") => {}
+            // Any verbose, release/profile, feature, target, or help flag falls
+            // back to Cargo + `naspeed-rustc-demand`.
+            _ => return false,
+        }
+    }
+    if target_dir.is_none()
+        && let Some(td) = std::env::var_os("CARGO_TARGET_DIR")
+        && !td.is_empty()
+    {
+        target_dir = Some(PathBuf::from(td).join("debug").join("deps"));
+    }
+    matches!(
+        commands::fast_patch::run(&commands::fast_patch::PatchArgs { bin, target_dir }),
+        Ok(0)
+    )
 }
 
 fn lazy_driver() -> Result<PathBuf> {

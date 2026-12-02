@@ -11,12 +11,14 @@
 
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use filetime::FileTime;
+use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use super::baked_paths;
@@ -68,6 +70,7 @@ struct Job<'a> {
     warm_args: Option<Vec<OsString>>,
     rust_action_cache: bool,
     crate_name: &'a str,
+    cargo_home: PathBuf,
     explicit_process_env: bool,
     stderr_mode: StderrMode,
 }
@@ -213,6 +216,7 @@ pub(crate) fn run_in(
         warm_args,
         rust_action_cache,
         crate_name: inv.crate_name.as_deref().unwrap_or_default(),
+        cargo_home,
         explicit_process_env,
         stderr_mode,
     };
@@ -299,7 +303,7 @@ impl Job<'_> {
             }
         }
         self.install_build_script_launcher(&entry);
-        replay(&entry, &self.placeholders, self.stderr_mode);
+        replay(&entry, &self.placeholders, &self.stderr_mode);
         if !self.explicit_process_env
             && let Some(args) = &self.warm_args
         {
@@ -568,7 +572,7 @@ impl Job<'_> {
                 &self.cwd,
                 &self.env,
                 Some(&permit),
-                self.stderr_mode,
+                self.stderr_mode.clone(),
             )
         } else {
             run_teed_permitted(self.program, &run_args, &[], Some(&permit))
@@ -588,6 +592,14 @@ impl Job<'_> {
             return code;
         }
         let printed = printed.as_ref().map(|p| p.0.as_path());
+        if self.cacheable.kind == UnitKind::Executable
+            && self.should_async_store_executable()
+            && self
+                .try_spawn_async_executable_store(inv, &output, started, compile_ms, printed)
+                .unwrap_or(false)
+        {
+            return code;
+        }
         match self.store_outputs(inv, &output, started, compile_ms, printed) {
             Ok(key) => {
                 info!(crate_name = ?inv.crate_name, %key, "miss stored");
@@ -602,6 +614,234 @@ impl Job<'_> {
         // Also after a refused store: a full volume is when gc matters most.
         crate::gc::auto::maybe_spawn(&self.store.root, self.settings.min_free_disk_pct);
         code
+    }
+
+    fn should_async_store_executable(&self) -> bool {
+        if self.check.is_some() {
+            return false;
+        }
+        if std::env::var("NASPEED_SYNC_STORE")
+            .ok()
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+        {
+            return false;
+        }
+        self.explicit_process_env
+            || std::env::var("NASPEED_ASYNC_EXECUTABLE_STORE")
+                .ok()
+                .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+    }
+
+    /// Snapshot the freshly linked executable + own objects via O(1) CoW
+    /// `clonefile`/`reflink` into a private stage directory and hand the heavy
+    /// baked-path scan, BLAKE3 hashing, and CAS ingest to a detached
+    /// `naspeed __store-executable` background helper.
+    ///
+    /// Returns `Ok(true)` once handed off, or `Ok(false)` to fall back to
+    /// synchronous `store_outputs` (e.g. on non-CoW filesystems).
+    fn try_spawn_async_executable_store(
+        &self,
+        inv: &RustcInvocation,
+        output: &TeedOutput,
+        started: SystemTime,
+        compile_ms: u64,
+        printed_link: Option<&Path>,
+    ) -> Result<bool> {
+        let (Some(stdout), Some(stderr)) = (&output.stdout, &output.stderr) else {
+            return Ok(false);
+        };
+        let out_dir = &self.cacheable.out_dir;
+        let stem = &self.cacheable.output_stem;
+        let (plain, lib) = (format!("{stem}."), format!("lib{stem}."));
+        let dep_name = format!("{stem}.d");
+        let since = started - Duration::from_secs(1);
+        let emit_link = inv.emit_kinds().any(|k| k == "link");
+        let emit_meta = inv.emit_kinds().any(|k| k == "metadata");
+
+        let mut pending = Vec::new();
+        let mut dep_info = None;
+        let mut env_deps = Vec::new();
+        let mut names: Vec<_> = std::fs::read_dir(out_dir)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| {
+                !n.ends_with(".naspeed-real")
+                    && !n.starts_with(".naspeed-")
+                    && (n.starts_with(&plain) || n.starts_with(&lib) || n == stem)
+            })
+            .collect();
+        names.sort();
+        for name in names {
+            let path = out_dir.join(&name);
+            let meta = std::fs::symlink_metadata(&path)?;
+            if meta.is_dir() && name.ends_with(".dSYM") {
+                if emit_link {
+                    executable::collect_bundle(out_dir, &name, since, &mut pending)?;
+                }
+                continue;
+            }
+            if !meta.file_type().is_file() || meta.modified()? < since {
+                continue;
+            }
+            if name == dep_name {
+                let raw = std::fs::read_to_string(&path)?;
+                env_deps = cache_key::env_dep_names(&raw);
+                if self.cacheable.source_kind == SourceKind::Local {
+                    env_deps.extend(cache_key::dep_info_files(&raw).into_iter().map(|f| {
+                        format!("{}{}", cache_key::FILE_DEP, self.placeholders.encode(&f))
+                    }));
+                }
+                dep_info = Some(DepInfoFile {
+                    name,
+                    text: self.placeholders.encode(&raw),
+                });
+            } else {
+                if name.ends_with(".rmeta") && !emit_meta {
+                    continue;
+                }
+                if (name.ends_with(".rlib")
+                    || name.ends_with(".dylib")
+                    || name.ends_with(".so")
+                    || name.ends_with(".dll")
+                    || name == crate::platform::exe_name(stem))
+                    && !emit_link
+                {
+                    continue;
+                }
+                pending.push((name, path, crate::platform::mode_of(&meta)));
+            }
+        }
+
+        let exe_name = crate::platform::exe_name(stem);
+        let Some(binary_index) = pending.iter().position(|(name, ..)| *name == exe_name) else {
+            return Ok(false);
+        };
+        if inv.emit_kinds().any(|k| k == "dep-info") && dep_info.is_none() {
+            return Ok(false);
+        }
+        if self.cacheable.source_kind == SourceKind::Local
+            && !env_deps.iter().any(|d| d.starts_with(cache_key::FILE_DEP))
+        {
+            return Ok(false);
+        }
+        for dep in &env_deps {
+            if let Some(path) = dep.strip_prefix(cache_key::FILE_DEP) {
+                if path.starts_with(crate::store::path_placeholders::PROFILE_TOKEN) {
+                    continue;
+                }
+                let path = self.cwd.join(self.placeholders.decode(path));
+                let mtime = std::fs::metadata(&path)?.modified()?;
+                if edited_during(mtime, started) {
+                    return Ok(false);
+                }
+            }
+        }
+
+        let incremental_dir = inv
+            .tokens
+            .iter()
+            .filter(|t| t.flag == "-C")
+            .find_map(|t| t.value.as_deref()?.to_str()?.strip_prefix("incremental="))
+            .map(|d| self.cwd.join(d));
+        let Some(printed_link) = printed_link else {
+            return Ok(false);
+        };
+        let link = executable::read_link(
+            printed_link,
+            &LinkScope {
+                cwd: &self.cwd,
+                out_dir,
+                stem,
+                incremental_dir: incremental_dir.as_deref(),
+                sysroot: &self.toolchain.sysroot,
+            },
+            &self.placeholders,
+        )?;
+        executable::add_own_objects(&mut pending, out_dir, link.own_objects)?;
+        executable::check_size(&pending, self.settings.executable_cache_max_entry_mb)?;
+        env_deps.extend(link.deps);
+
+        // CoW-clone every output into a private stage directory inside `<store>/tmp`.
+        static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage_dir = self
+            .store
+            .root
+            .join("tmp")
+            .join(format!("async-exe-{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&stage_dir)?;
+
+        let mut staged_pending = Vec::with_capacity(pending.len());
+        for (i, (name, src, mode)) in pending.into_iter().enumerate() {
+            let dst = stage_dir.join(format!("o{i}"));
+            match cow_copy::try_clone_only(&src, &dst) {
+                Ok(true) => staged_pending.push((name, dst, mode)),
+                Ok(false) | Err(_) => {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    return Ok(false);
+                }
+            }
+        }
+
+        let started_dur = started.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let job = AsyncExecutableJob {
+            store_root: self.store.root.clone(),
+            cow_mode: match self.settings.cow_mode {
+                CowMode::Auto => "auto".into(),
+                CowMode::Copy => "copy".into(),
+                CowMode::Hardlink => "hardlink".into(),
+            },
+            min_free_disk_pct: self.settings.min_free_disk_pct,
+            tier1: self.tier1.clone(),
+            unit: self.unit.clone(),
+            crate_name: inv.crate_name.clone().unwrap_or_default(),
+            compile_ms,
+            started_secs: started_dur.as_secs(),
+            started_nanos: started_dur.subsec_nanos(),
+            profile_dir: self.cacheable.profile_dir.clone(),
+            source_root: self.cacheable.source_root.clone(),
+            source_is_local: self.cacheable.source_kind == SourceKind::Local,
+            cwd: self.cwd.clone(),
+            env: self.env.clone(),
+            cargo_home: self.cargo_home.clone(),
+            stdout: self.placeholders.encode(stdout),
+            stderr: self.placeholders.encode(stderr),
+            dep_info,
+            env_deps,
+            stage_dir: stage_dir.clone(),
+            staged_pending,
+            binary_index,
+            tier1_fields: self.get_tier1_fields(inv).to_vec(),
+        };
+        let job_path = stage_dir.join("job.json");
+        if std::fs::write(&job_path, serde_json::to_vec(&job)?).is_err() {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Ok(false);
+        }
+
+        let Some(exe) = crate::engine::direct_build::wrapper_exe()
+            .or_else(|| std::env::current_exe().ok())
+        else {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Ok(false);
+        };
+        let mut cmd = Command::new(exe);
+        cmd.arg("__store-executable")
+            .arg(&job_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        if cmd.spawn().is_err() {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Ok(false);
+        }
+        debug!(crate_name = ?inv.crate_name, "spawned async executable CAS store");
+        Ok(true)
     }
 
     /// For a build script, put naspeed's launcher where cargo expects the
@@ -1010,11 +1250,14 @@ impl std::fmt::Display for CorruptObject {
 
 impl std::error::Error for CorruptObject {}
 
-fn replay(entry: &Entry, ph: &Placeholders, stderr_mode: StderrMode) {
-    let mut out = std::io::stdout().lock();
-    let _ = out.write_all(ph.decode(&entry.stdout).as_bytes());
-    let _ = out.flush();
-    let mut err = std::io::stderr().lock();
+fn replay(entry: &Entry, ph: &Placeholders, stderr_mode: &StderrMode) {
+    if !matches!(stderr_mode, StderrMode::CaptureRustcJson(_)) {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(ph.decode(&entry.stdout).as_bytes());
+        let _ = out.flush();
+    }
+    let mut err = (!matches!(stderr_mode, StderrMode::CaptureRustcJson(_)))
+        .then(|| std::io::stderr().lock());
     for line in entry.stderr.split_inclusive('\n') {
         let decoded = if line.starts_with('{') {
             ph.decode_json(line)
@@ -1023,16 +1266,25 @@ fn replay(entry: &Entry, ph: &Placeholders, stderr_mode: StderrMode) {
         };
         match stderr_mode {
             StderrMode::Raw => {
-                let _ = err.write_all(decoded.as_bytes());
+                if let Some(ref mut err) = err {
+                    let _ = err.write_all(decoded.as_bytes());
+                }
             }
             StderrMode::RenderRustcJson => {
-                if let Some(rendered) = render_rustc_stderr_line(&decoded) {
+                if let Some(rendered) = render_rustc_stderr_line(&decoded)
+                    && let Some(ref mut err) = err
+                {
                     let _ = err.write_all(rendered.as_bytes());
                 }
             }
+            StderrMode::CaptureRustcJson(sink) => {
+                sink.push_rustc_line(&decoded);
+            }
         }
     }
-    let _ = err.flush();
+    if let Some(ref mut err) = err {
+        let _ = err.flush();
+    }
 }
 
 pub(crate) struct TeedOutput {
@@ -1069,7 +1321,7 @@ fn tee_stderr<R: Read + Send + 'static>(src: R, mode: StderrMode) -> Vec<u8> {
         match reader.read_until(b'\n', &mut line) {
             Ok(0) | Err(_) => break,
             Ok(_) => {
-                match mode {
+                match &mode {
                     StderrMode::Raw => {
                         let mut dst = std::io::stderr().lock();
                         let _ = dst.write_all(&line);
@@ -1082,6 +1334,10 @@ fn tee_stderr<R: Read + Send + 'static>(src: R, mode: StderrMode) -> Vec<u8> {
                             let _ = dst.write_all(rendered.as_bytes());
                             let _ = dst.flush();
                         }
+                    }
+                    StderrMode::CaptureRustcJson(sink) => {
+                        let text = String::from_utf8_lossy(&line);
+                        sink.push_rustc_line(&text);
                     }
                 }
                 all.extend_from_slice(&line);
@@ -1148,7 +1404,14 @@ fn run_teed_command(
         .with_context(|| format!("spawn {}", program.display()))?;
     let stdout = child.stdout.take().context("stdout")?;
     let stderr = child.stderr.take().context("stderr")?;
-    let out_thread = std::thread::spawn(move || tee(stdout, std::io::stdout()));
+    let capture_mode = matches!(stderr_mode, StderrMode::CaptureRustcJson(_));
+    let out_thread = std::thread::spawn(move || {
+        if capture_mode {
+            tee(stdout, std::io::sink())
+        } else {
+            tee(stdout, std::io::stdout())
+        }
+    });
     let err_thread = std::thread::spawn(move || tee_stderr(stderr, stderr_mode));
     if let Some(p) = permit {
         p.started(child.id());
@@ -1164,6 +1427,191 @@ fn run_teed_command(
         stdout: String::from_utf8(stdout).ok(),
         stderr: String::from_utf8(stderr).ok(),
     })
+}
+
+#[derive(Serialize, Deserialize)]
+struct AsyncExecutableJob {
+    store_root: PathBuf,
+    cow_mode: String,
+    min_free_disk_pct: f64,
+    tier1: String,
+    unit: String,
+    crate_name: String,
+    compile_ms: u64,
+    started_secs: u64,
+    started_nanos: u32,
+    profile_dir: PathBuf,
+    source_root: PathBuf,
+    source_is_local: bool,
+    cwd: PathBuf,
+    env: Env,
+    cargo_home: PathBuf,
+    stdout: String,
+    stderr: String,
+    dep_info: Option<DepInfoFile>,
+    env_deps: Vec<String>,
+    stage_dir: PathBuf,
+    staged_pending: Vec<(String, PathBuf, u32)>,
+    binary_index: usize,
+    tier1_fields: Vec<KeyField>,
+}
+
+struct StageDirGuard(PathBuf);
+
+impl Drop for StageDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Entry point for detached `naspeed __store-executable <job.json>` helper.
+/// Finishes baked-path scanning, BLAKE3 hashing, and CAS ingestion off the
+/// foreground critical path, then deletes the private CoW stage directory.
+pub fn run_async_executable_store(job_path: &Path) -> u8 {
+    crate::platform::lower_priority();
+    let fallback_dir = job_path.parent().map(Path::to_path_buf);
+    let data = match std::fs::read(job_path) {
+        Ok(d) => d,
+        Err(_) => {
+            if let Some(d) = fallback_dir {
+                let _ = std::fs::remove_dir_all(d);
+            }
+            return 0;
+        }
+    };
+    let job: AsyncExecutableJob = match serde_json::from_slice(&data) {
+        Ok(j) => j,
+        Err(_) => {
+            if let Some(d) = fallback_dir {
+                let _ = std::fs::remove_dir_all(d);
+            }
+            return 0;
+        }
+    };
+    let _cleanup = StageDirGuard(job.stage_dir.clone());
+    if let Err(e) = finish_async_executable_store(job) {
+        warn!("async executable store skipped: {e:#}");
+    }
+    0
+}
+
+fn finish_async_executable_store(mut job: AsyncExecutableJob) -> Result<()> {
+    let cow_mode = match job.cow_mode.as_str() {
+        "copy" => CowMode::Copy,
+        "hardlink" => CowMode::Hardlink,
+        _ => CowMode::Auto,
+    };
+    let store = Store::open(&job.store_root, cow_mode)?;
+    let _shared = store.shared_lock()?;
+    let _key_lock = store.key_lock(&job.tier1)?;
+
+    let mut placeholders = Placeholders::new(&job.profile_dir, &job.cargo_home);
+    if job.source_is_local {
+        placeholders = placeholders.with_workspace(&job.source_root);
+    }
+    let scope = baked_paths::BakedScope {
+        ph: &placeholders,
+        profile_dir: &job.profile_dir,
+        checkout: job.source_is_local.then_some(job.source_root.as_path()),
+    };
+    let binary_path = job
+        .staged_pending
+        .get(job.binary_index)
+        .map(|(_, p, _)| p.as_path())
+        .context("missing staged executable binary")?;
+    let mut prehashed = baked_paths::key_baked_paths_with_hashes(
+        &mut job.env_deps,
+        &[binary_path],
+        &job.env,
+        &scope,
+    )?;
+
+    let (key, tier2_fields) = cache_key::tier2_traced(
+        &job.tier1,
+        &job.env_deps,
+        &job.env,
+        &placeholders,
+        &job.cwd,
+    );
+
+    // Re-verify local sources and link inputs didn't change during/after compile
+    // before committing the async entry (prevents any stale-key race if the user
+    // starts another edit immediately).
+    let started = UNIX_EPOCH + Duration::new(job.started_secs, job.started_nanos);
+    for dep in &job.env_deps {
+        if let Some(path) = dep.strip_prefix(cache_key::FILE_DEP) {
+            if path.starts_with(crate::store::path_placeholders::PROFILE_TOKEN) {
+                continue;
+            }
+            let path = job.cwd.join(placeholders.decode(path));
+            let mtime = std::fs::metadata(&path)?.modified()?;
+            if edited_during(mtime, started) {
+                bail!("{} changed before async store completed", path.display());
+            }
+        } else if let Some(path) = dep.strip_prefix(link_inputs::LINK_DEP) {
+            let path = job.cwd.join(placeholders.decode(path));
+            let mtime = std::fs::metadata(&path)?.modified()?;
+            if edited_during(mtime, started) {
+                bail!("{} changed before async store completed", path.display());
+            }
+        }
+    }
+
+    store.ensure_room(job.min_free_disk_pct)?;
+    let mut outputs = Vec::with_capacity(job.staged_pending.len());
+    for (name, path, mode) in job.staged_pending {
+        let pre = prehashed.remove(&path);
+        let (object, size) = store.ingest_object_prehashed(&path, pre, false)?;
+        outputs.push(OutputFile {
+            name,
+            object,
+            size,
+            mode,
+        });
+    }
+
+    let entry = Entry {
+        version: ENTRY_VERSION,
+        key: key.clone(),
+        tier1: job.tier1.clone(),
+        crate_name: job.crate_name.clone(),
+        outputs,
+        dep_info: job.dep_info,
+        stdout: job.stdout,
+        stderr: job.stderr,
+        created: now_secs(),
+        texts: Vec::new(),
+        symlinks: Vec::new(),
+        dirs: Vec::new(),
+        compile_ms: job.compile_ms,
+    };
+    let manifest = Manifest::new(job.env_deps);
+    store.write_entry(&entry)?;
+    store.write_manifest(&job.tier1, &manifest)?;
+    executable::drop_replaced(&store, &job.unit, &key);
+    key_inputs::write(
+        &store,
+        &KeyRecord {
+            version: key_inputs::RECORD_VERSION,
+            key: key.clone(),
+            tier1: job.tier1,
+            crate_name: entry.crate_name.clone(),
+            unit: job.unit,
+            created: entry.created,
+            tier1_fields: job.tier1_fields,
+            tier2_fields,
+        },
+    );
+    let size = entry.size();
+    store.append_usage(&Record::Miss {
+        key: key.clone(),
+        crate_name: entry.crate_name,
+        size,
+        compile_ms: job.compile_ms,
+    });
+    info!(crate_name = %job.crate_name, %key, "async executable miss stored");
+    crate::gc::auto::maybe_spawn(&store.root, job.min_free_disk_pct);
+    Ok(())
 }
 
 #[cfg(test)]

@@ -28,6 +28,7 @@ use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -40,7 +41,9 @@ use crate::config::{CowMode, Settings, cargo_home};
 use crate::store::content_hash::hash_file;
 use crate::store::cow_copy;
 use crate::wrapper::build_script_run::rerun_inputs;
-use crate::wrapper::{cache_key, cacheability, current_env, extern_identity, rustc_args};
+use crate::wrapper::{
+    DiagnosticSink, cache_key, cacheability, current_env, extern_identity, rustc_args,
+};
 
 /// Environment variable set during Cargo fallback runs so the rustc wrapper
 /// records each successful local workspace crate invocation as JSONL.
@@ -157,13 +160,29 @@ struct BuildPlan {
     run_executable: Option<ExecutableInfo>,
 }
 
+fn is_naspeed_workspace_driver(program: &Path) -> bool {
+    matches!(
+        program.file_name().and_then(|n| n.to_str()),
+        Some("naspeed-rustc-demand" | "naspeed-rustc-lazy" | "naspeed-rustc-split")
+    )
+}
+
 /// Called from `wrapper::run` after a successful (`code == 0`) rustc invocation
 /// when `NASPEED_RECORD_PLAN` is set. Appends one JSONL line for local workspace
-/// crates (skipping registry/git crates and build scripts).
+/// crates (skipping registry/git crates and build scripts). Supports both plain
+/// `rustc` and naspeed's own workspace drivers (`naspeed-rustc-demand`, etc.).
 pub fn maybe_record_invocation(record_path: &Path, program: &Path, args: &[OsString]) {
-    if !cacheability::is_rustc_program(program) {
+    let rustc_flag_args: &[OsString] = if cacheability::is_rustc_program(program) {
+        args
+    } else if is_naspeed_workspace_driver(program)
+        && args
+            .first()
+            .is_some_and(|a| cacheability::is_rustc_program(Path::new(a)))
+    {
+        &args[1..]
+    } else {
         return;
-    }
+    };
     let Ok(cwd) = std::env::current_dir() else {
         return;
     };
@@ -172,7 +191,7 @@ pub fn maybe_record_invocation(record_path: &Path, program: &Path, args: &[OsStr
         .get("CARGO_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(cargo_home);
-    let Ok(expanded) = rustc_args::expand_response_files(args, &cwd) else {
+    let Ok(expanded) = rustc_args::expand_response_files(rustc_flag_args, &cwd) else {
         return;
     };
     let inv = rustc_args::parse(&expanded);
@@ -340,7 +359,7 @@ pub fn run(verb: &str, args: &[OsString], separator: bool) -> Result<Option<u8>>
                         dirty = dirty_indices.len(),
                         "direct_build: tier1 direct DAG rebuild (0 cargo)"
                     );
-                    match execute_direct_dag(&mut plan, &dirty_indices, &settings) {
+                    match execute_direct_dag(&mut plan, &dirty_indices, &settings, None) {
                         Ok(0) => {
                             plan.created_unix_secs = now_unix_secs();
                             let _ = save_plan(&plan_path, &plan);
@@ -792,6 +811,10 @@ fn capture_plan_env() -> BTreeMap<String, String> {
         "NASPEED_COW_MODE",
         "NASPEED_STORE",
         "NASPEED_DISABLED",
+        "NASPEED_LAZY_APP_PATCH",
+        "NASPEED_LAZY_APP_LIVE",
+        "NASPEED_LAZY_RUN_DRIVER",
+        "NASPEED_SPLIT_LINK_DRIVER",
     ];
     const PREFIXES: &[&str] = &["CARGO_PROFILE_", "CARGO_TARGET_"];
 
@@ -980,6 +1003,7 @@ fn execute_direct_dag(
     plan: &mut BuildPlan,
     dirty_direct: &[usize],
     settings: &Settings,
+    sink: Option<Arc<DiagnosticSink>>,
 ) -> Result<i32> {
     let n = plan.units.len();
     let mut api_dirty = vec![false; n];
@@ -1082,7 +1106,17 @@ fn execute_direct_dag(
         let outcomes: Vec<UnitRunSnapshot> = if prepared.len() == 1 {
             let (idx, old_rmeta, old_rlib_hash, program, os_args, cwd, env) =
                 prepared.into_iter().next().unwrap();
-            let code = crate::wrapper::run_recorded(settings, &program, &os_args, &cwd, &env);
+            let code = match &sink {
+                Some(s) => crate::wrapper::run_recorded_captured(
+                    settings,
+                    &program,
+                    &os_args,
+                    &cwd,
+                    &env,
+                    Arc::clone(s),
+                ),
+                None => crate::wrapper::run_recorded(settings, &program, &os_args, &cwd, &env),
+            };
             vec![UnitRunSnapshot {
                 idx,
                 old_rmeta,
@@ -1095,10 +1129,16 @@ fn execute_direct_dag(
                     .into_iter()
                     .map(
                         |(idx, old_rmeta, old_rlib_hash, program, os_args, cwd, env)| {
+                            let sink_clone = sink.clone();
                             scope.spawn(move || {
-                                let code = crate::wrapper::run_recorded(
-                                    settings, &program, &os_args, &cwd, &env,
-                                );
+                                let code = match sink_clone {
+                                    Some(s) => crate::wrapper::run_recorded_captured(
+                                        settings, &program, &os_args, &cwd, &env, s,
+                                    ),
+                                    None => crate::wrapper::run_recorded(
+                                        settings, &program, &os_args, &cwd, &env,
+                                    ),
+                                };
                                 UnitRunSnapshot {
                                     idx,
                                     old_rmeta,
@@ -1370,7 +1410,7 @@ fn record_via_cargo(
     }
 }
 
-fn wrapper_exe() -> Option<PathBuf> {
+pub(crate) fn wrapper_exe() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let real = dunce::canonicalize(&exe).unwrap_or(exe);
     if !crate::cli::invoked_as_ns(real.as_os_str()) {
@@ -1969,4 +2009,211 @@ fn save_plan(path: &Path, plan: &BuildPlan) -> Result<()> {
     std::fs::write(&tmp, data)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// Filter `--message-format*` out of `ns dev`'s `cargo build` args so the
+/// shape key is stable across TTY/non-TTY runs.
+fn dev_build_os_args(args: &[String]) -> Vec<OsString> {
+    args.iter()
+        .skip_while(|a| a.as_str() == "build")
+        .filter(|a| !a.starts_with("--message-format"))
+        .map(OsString::from)
+        .collect()
+}
+
+fn dev_plan_path(
+    root: &Path,
+    cargo_args: &[OsString],
+    live: Option<&str>,
+    driver: Option<&Path>,
+) -> Option<(DiscoveredWorkspace, PathBuf)> {
+    let root = normalize_path(root);
+    let ws = discover_workspace(&root, cargo_args)?;
+    let mut h = blake3::Hasher::new();
+    h.update(b"naspeed-dev-direct-plan-v1\x1f");
+    h.update(ws.root.to_string_lossy().as_bytes());
+    h.update(b"\x1f");
+    for arg in cargo_args {
+        h.update(arg.to_string_lossy().as_bytes());
+        h.update(b"\x1e");
+    }
+    h.update(b"\x1f");
+    if let Some(sel) = live {
+        h.update(sel.as_bytes());
+    }
+    h.update(b"\x1f");
+    if let Some(drv) = driver {
+        h.update(drv.to_string_lossy().as_bytes());
+    }
+    let key = h.finalize().to_hex()[..32].to_owned();
+    let plan_path = ws.target_dir.join(".naspeed-plan").join(format!("dev-{key}.json"));
+    Some((ws, plan_path))
+}
+
+/// Allocate a temporary JSONL path for recording workspace units during an
+/// `ns dev` Cargo build.
+pub(crate) fn new_dev_record_path(root: &Path, args: &[String]) -> Option<PathBuf> {
+    if disabled_by_env() {
+        return None;
+    }
+    let os_args = dev_build_os_args(args);
+    let root = normalize_path(root);
+    let ws = discover_workspace(&root, &os_args)?;
+    let plan_dir = ws.target_dir.join(".naspeed-plan");
+    std::fs::create_dir_all(&plan_dir).ok()?;
+    let seq = UPLIFT_SEQ.fetch_add(1, Ordering::Relaxed);
+    Some(plan_dir.join(format!(".dev-rec-{}-{seq}.jsonl", std::process::id())))
+}
+
+/// Persist a Zero-Cargo `BuildPlan` after a successful `ns dev` Cargo build so
+/// subsequent `.rs` edits skip Cargo completely.
+pub(crate) fn record_dev_plan(
+    root: &Path,
+    args: &[String],
+    live: Option<&str>,
+    driver: Option<&Path>,
+    raw_json_lines: &[String],
+    record_file: &Path,
+) {
+    let recorded = read_recorded_invocations(record_file);
+    let _ = std::fs::remove_file(record_file);
+    if disabled_by_env() {
+        return;
+    }
+    let os_args = dev_build_os_args(args);
+    let Some((ws, plan_path)) = dev_plan_path(root, &os_args, live, driver) else {
+        return;
+    };
+    let mut artifacts = Vec::new();
+    let mut build_script_out_dirs = Vec::new();
+    for line in raw_json_lines {
+        let Ok(msg) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        match msg["reason"].as_str() {
+            Some("compiler-artifact") => {
+                if let Some(a) = parse_artifact_msg(&msg) {
+                    artifacts.push(a);
+                }
+            }
+            Some("build-script-executed") => {
+                if let Some(out_dir) = msg["out_dir"].as_str() {
+                    build_script_out_dirs.push(normalize_path(Path::new(out_dir)));
+                }
+            }
+            _ => {}
+        }
+    }
+    let prev_plan = load_plan(&plan_path);
+    if let Some(plan) = compile_plan(
+        &ws,
+        &os_args,
+        &artifacts,
+        &build_script_out_dirs,
+        &recorded,
+        prev_plan.as_ref(),
+    ) {
+        let _ = save_plan(&plan_path, &plan);
+    }
+}
+
+/// Try to serve an `ns dev` build cycle without spawning Cargo (Tier 0 no-op
+/// or Tier 1 direct in-process DAG rebuild, supporting both plain `rustc` and
+/// `naspeed-rustc-demand` / `lazy` / `split` workspace drivers).
+///
+/// Returns `Ok(Some(outcome))` when handled directly, or `Ok(None)` to fall
+/// back cleanly to `run_cargo`.
+pub(crate) fn try_dev_build(
+    root: &Path,
+    args: &[String],
+    live: Option<&str>,
+    driver: Option<&Path>,
+    bus: &crate::dev::log_bus::LogBus,
+) -> Result<Option<crate::dev::cargo_runner::CargoOutcome>> {
+    use crate::dev::cargo_runner::CargoOutcome;
+    use crate::dev::log_bus::{LogSource, Stream};
+
+    if disabled_by_env() {
+        return Ok(None);
+    }
+    let settings = Settings::load();
+    if settings.disabled {
+        return Ok(None);
+    }
+    let os_args = dev_build_os_args(args);
+    if !is_supported_cargo_args(&os_args) {
+        return Ok(None);
+    }
+    let Some((_, plan_path)) = dev_plan_path(root, &os_args, live, driver) else {
+        return Ok(None);
+    };
+    let Some(mut plan) = load_plan(&plan_path) else {
+        return Ok(None);
+    };
+    if !check_cargo_triggers(&plan) {
+        return Ok(None);
+    }
+
+    let executables = |p: &BuildPlan| -> Vec<(String, PathBuf)> {
+        p.executables
+            .iter()
+            .map(|e| (e.target_name.clone(), e.path.clone()))
+            .collect()
+    };
+
+    match classify_units(&plan) {
+        UnitCheck::AllClean => {
+            info!("direct_build(dev): tier0 hit (0 cargo, 0 rustc)");
+            Ok(Some(CargoOutcome {
+                success: true,
+                errors: Vec::new(),
+                executables: executables(&plan),
+                interrupted: false,
+            }))
+        }
+        UnitCheck::DirectDirty(dirty_indices) => {
+            if !can_direct_rebuild(&plan, &dirty_indices) {
+                return Ok(None);
+            }
+            info!(
+                dirty = dirty_indices.len(),
+                "direct_build(dev): tier1 direct DAG rebuild (0 cargo)"
+            );
+            let sink = Arc::new(DiagnosticSink::default());
+            match execute_direct_dag(&mut plan, &dirty_indices, &settings, Some(Arc::clone(&sink)))
+            {
+                Ok(code) => {
+                    let lines = sink.lines.lock().unwrap().clone();
+                    let errors = sink.errors.lock().unwrap().clone();
+                    for chunk in lines {
+                        for l in chunk.lines() {
+                            bus.log(LogSource::Build, Stream::Stderr, l.to_owned());
+                        }
+                    }
+                    if code == 0 {
+                        plan.created_unix_secs = now_unix_secs();
+                        let _ = save_plan(&plan_path, &plan);
+                        Ok(Some(CargoOutcome {
+                            success: true,
+                            errors: Vec::new(),
+                            executables: executables(&plan),
+                            interrupted: false,
+                        }))
+                    } else {
+                        Ok(Some(CargoOutcome {
+                            success: false,
+                            errors,
+                            executables: Vec::new(),
+                            interrupted: false,
+                        }))
+                    }
+                }
+                Err(e) => {
+                    warn!("direct_build(dev): tier1 error, falling back to cargo: {e:#}");
+                    Ok(None)
+                }
+            }
+        }
+        UnitCheck::NeedsCargo(_) => Ok(None),
+    }
 }
