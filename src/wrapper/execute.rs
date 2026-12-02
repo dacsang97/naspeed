@@ -30,7 +30,7 @@ use super::key_inputs::{self, KeyField, KeyRecord};
 use super::link_inputs::{self, LinkScope};
 use super::rustc_args::{self, RustcInvocation};
 use super::toolchain_fingerprint;
-use super::{Env, current_env, exit_code};
+use super::{Env, StderrMode, current_env, exit_code, render_rustc_stderr_line};
 use crate::config::{CowMode, Settings, cargo_home};
 use crate::engine::rust;
 use crate::jobserver;
@@ -68,14 +68,28 @@ struct Job<'a> {
     warm_args: Option<Vec<OsString>>,
     rust_action_cache: bool,
     crate_name: &'a str,
+    explicit_process_env: bool,
+    stderr_mode: StderrMode,
 }
 
 pub fn run(settings: &Settings, program: &Path, args: &[OsString]) -> Option<i32> {
+    let cwd = std::env::current_dir().ok()?;
+    let env = current_env();
+    run_in(settings, program, args, cwd, env, false, StderrMode::Raw)
+}
+
+pub(crate) fn run_in(
+    settings: &Settings,
+    program: &Path,
+    args: &[OsString],
+    cwd: std::path::PathBuf,
+    env: Env,
+    explicit_process_env: bool,
+    stderr_mode: StderrMode,
+) -> Option<i32> {
     if !cacheability::is_rustc_program(program) {
         return None;
     }
-    let cwd = std::env::current_dir().ok()?;
-    let env = current_env();
     let cargo_home = env
         .get("CARGO_HOME")
         .map(std::path::PathBuf::from)
@@ -199,6 +213,8 @@ pub fn run(settings: &Settings, program: &Path, args: &[OsString]) -> Option<i32
         warm_args,
         rust_action_cache,
         crate_name: inv.crate_name.as_deref().unwrap_or_default(),
+        explicit_process_env,
+        stderr_mode,
     };
 
     if let Some(code) = job.try_hit() {
@@ -283,8 +299,10 @@ impl Job<'_> {
             }
         }
         self.install_build_script_launcher(&entry);
-        replay(&entry, &self.placeholders);
-        if let Some(args) = &self.warm_args {
+        replay(&entry, &self.placeholders, self.stderr_mode);
+        if !self.explicit_process_env
+            && let Some(args) = &self.warm_args
+        {
             super::incremental_warm::spawn(self.program, args);
         }
         let restore_ms = restore_started.elapsed().as_millis() as u64;
@@ -543,7 +561,18 @@ impl Job<'_> {
         let permit = jobserver::acquire(self.settings, self.args);
         debug!("rustc start");
         let rustc_started = Instant::now();
-        let output = run_teed_permitted(self.program, &run_args, &[], Some(&permit));
+        let output = if self.explicit_process_env {
+            run_teed_in(
+                self.program,
+                &run_args,
+                &self.cwd,
+                &self.env,
+                Some(&permit),
+                self.stderr_mode,
+            )
+        } else {
+            run_teed_permitted(self.program, &run_args, &[], Some(&permit))
+        };
         let compile_ms = rustc_started.elapsed().as_millis() as u64;
         debug!("rustc end");
         drop(permit);
@@ -981,7 +1010,7 @@ impl std::fmt::Display for CorruptObject {
 
 impl std::error::Error for CorruptObject {}
 
-fn replay(entry: &Entry, ph: &Placeholders) {
+fn replay(entry: &Entry, ph: &Placeholders, stderr_mode: StderrMode) {
     let mut out = std::io::stdout().lock();
     let _ = out.write_all(ph.decode(&entry.stdout).as_bytes());
     let _ = out.flush();
@@ -992,7 +1021,16 @@ fn replay(entry: &Entry, ph: &Placeholders) {
         } else {
             ph.decode(line)
         };
-        let _ = err.write_all(decoded.as_bytes());
+        match stderr_mode {
+            StderrMode::Raw => {
+                let _ = err.write_all(decoded.as_bytes());
+            }
+            StderrMode::RenderRustcJson => {
+                if let Some(rendered) = render_rustc_stderr_line(&decoded) {
+                    let _ = err.write_all(rendered.as_bytes());
+                }
+            }
+        }
     }
     let _ = err.flush();
 }
@@ -1022,6 +1060,37 @@ fn tee<R: Read + Send + 'static, W: Write>(src: R, mut dst: W) -> Vec<u8> {
     all
 }
 
+fn tee_stderr<R: Read + Send + 'static>(src: R, mode: StderrMode) -> Vec<u8> {
+    let mut reader = BufReader::new(src);
+    let mut all = Vec::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                match mode {
+                    StderrMode::Raw => {
+                        let mut dst = std::io::stderr().lock();
+                        let _ = dst.write_all(&line);
+                        let _ = dst.flush();
+                    }
+                    StderrMode::RenderRustcJson => {
+                        let text = String::from_utf8_lossy(&line);
+                        if let Some(rendered) = render_rustc_stderr_line(&text) {
+                            let mut dst = std::io::stderr().lock();
+                            let _ = dst.write_all(rendered.as_bytes());
+                            let _ = dst.flush();
+                        }
+                    }
+                }
+                all.extend_from_slice(&line);
+            }
+        }
+    }
+    all
+}
+
 /// Run a program, forwarding each stdout/stderr line as soon as it is written.
 pub(crate) fn run_teed(program: &Path, args: &[OsString]) -> Result<TeedOutput> {
     run_teed_env(program, args, &[])
@@ -1044,9 +1113,34 @@ pub(crate) fn run_teed_permitted(
     envs: &[(OsString, OsString)],
     permit: Option<&jobserver::RustcPermit>,
 ) -> Result<TeedOutput> {
-    let mut child = Command::new(program)
-        .args(args)
-        .envs(envs.iter().map(|(k, v)| (k, v)))
+    let mut cmd = Command::new(program);
+    cmd.args(args).envs(envs.iter().map(|(k, v)| (k, v)));
+    run_teed_command(program, cmd, permit, StderrMode::Raw)
+}
+
+/// Run a rustc command with explicit working directory and environment,
+/// optionally rendering JSON diagnostics to human stderr while preserving
+/// raw rustc stderr in `TeedOutput` for CAS storage.
+pub(crate) fn run_teed_in(
+    program: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    env: &Env,
+    permit: Option<&jobserver::RustcPermit>,
+    stderr_mode: StderrMode,
+) -> Result<TeedOutput> {
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(cwd).env_clear().envs(env);
+    run_teed_command(program, cmd, permit, stderr_mode)
+}
+
+fn run_teed_command(
+    program: &Path,
+    mut cmd: Command,
+    permit: Option<&jobserver::RustcPermit>,
+    stderr_mode: StderrMode,
+) -> Result<TeedOutput> {
+    let mut child = cmd
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1055,7 +1149,7 @@ pub(crate) fn run_teed_permitted(
     let stdout = child.stdout.take().context("stdout")?;
     let stderr = child.stderr.take().context("stderr")?;
     let out_thread = std::thread::spawn(move || tee(stdout, std::io::stdout()));
-    let err_thread = std::thread::spawn(move || tee(stderr, std::io::stderr()));
+    let err_thread = std::thread::spawn(move || tee_stderr(stderr, stderr_mode));
     if let Some(p) = permit {
         p.started(child.id());
     }

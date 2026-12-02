@@ -18,13 +18,53 @@ pub mod toolchain_fingerprint;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Command, ExitStatus};
+use std::process::{Command, ExitStatus, Stdio};
 
 use crate::config::Settings;
 use crate::jobserver::{self, RustcPermit};
 
 pub type Env = BTreeMap<String, String>;
+
+/// How a wrapper invocation forwards rustc's stderr to the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StderrMode {
+    /// Forward raw bytes untouched (Cargo parses rustc's JSON messages).
+    Raw,
+    /// Render rustc JSON diagnostic lines to human text and hide internal
+    /// `$message_type: "artifact"` notifications (used when `direct_build`
+    /// invokes rustc directly without Cargo).
+    RenderRustcJson,
+}
+
+/// Format one line of rustc stderr for human display when running without Cargo.
+/// Returns `None` to suppress internal Cargo-protocol JSON notifications.
+pub(crate) fn render_rustc_stderr_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return Some(line.to_owned());
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return Some(line.to_owned());
+    };
+    match val.get("$message_type").and_then(|v| v.as_str()) {
+        Some("artifact") | Some("future_incompat") => None,
+        _ => {
+            if let Some(rendered) = val.get("rendered").and_then(|v| v.as_str()) {
+                if rendered.ends_with('\n') {
+                    Some(rendered.to_owned())
+                } else {
+                    Some(format!("{rendered}\n"))
+                }
+            } else if val.get("$message_type").is_some() {
+                None
+            } else {
+                Some(line.to_owned())
+            }
+        }
+    }
+}
 
 /// The process environment. Windows variable names are case-insensitive
 /// (`Path` is `PATH`), so they are upper-cased there to make lookups exact.
@@ -61,19 +101,66 @@ pub fn passthrough(program: &Path, args: &[OsString]) -> i32 {
 /// `passthrough` under a permit: the permit learns the child's pid while it
 /// runs and its peak memory once it exits.
 pub fn run_permitted(program: &Path, args: &[OsString], permit: Option<&RustcPermit>) -> i32 {
-    let result = Command::new(program)
-        .args(args)
-        .spawn()
-        .and_then(|mut child| {
-            if let Some(p) = permit {
-                p.started(child.id());
-            }
-            let status = child.wait()?;
-            if let Some(p) = permit {
-                p.finished(&child);
-            }
-            Ok(status)
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    run_command_permitted(program, cmd, permit, StderrMode::Raw)
+}
+
+/// Run a command with explicit working directory and environment under a permit.
+pub fn run_permitted_in(
+    program: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    env: &Env,
+    permit: Option<&RustcPermit>,
+    stderr_mode: StderrMode,
+) -> i32 {
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(cwd).env_clear().envs(env);
+    run_command_permitted(program, cmd, permit, stderr_mode)
+}
+
+fn run_command_permitted(
+    program: &Path,
+    mut cmd: Command,
+    permit: Option<&RustcPermit>,
+    stderr_mode: StderrMode,
+) -> i32 {
+    if stderr_mode == StderrMode::RenderRustcJson {
+        cmd.stderr(Stdio::piped());
+    }
+    let result = cmd.spawn().and_then(|mut child| {
+        let err_thread = child.stderr.take().map(|stderr| {
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stderr);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if let Some(rendered) = render_rustc_stderr_line(&line) {
+                                let mut out = std::io::stderr().lock();
+                                let _ = out.write_all(rendered.as_bytes());
+                                let _ = out.flush();
+                            }
+                        }
+                    }
+                }
+            })
         });
+        if let Some(p) = permit {
+            p.started(child.id());
+        }
+        let status = child.wait()?;
+        if let Some(p) = permit {
+            p.finished(&child);
+        }
+        if let Some(t) = err_thread {
+            let _ = t.join();
+        }
+        Ok(status)
+    });
     match result {
         Ok(status) => exit_code(status),
         Err(err) => {
@@ -109,12 +196,71 @@ pub fn run(argv: &[OsString]) -> i32 {
     if settings.disabled || is_probe_call(args) {
         return passthrough(program, args);
     }
-    match execute::run(&settings, program, args) {
+    let code = match execute::run(&settings, program, args) {
         Some(code) => code,
         None => {
             let permit = jobserver::acquire(&settings, args);
             tracing::debug!("rustc start");
             let code = run_permitted(program, args, Some(&permit));
+            tracing::debug!("rustc end");
+            code
+        }
+    };
+    if code == 0
+        && let Some(record_path) = std::env::var_os(crate::engine::direct_build::RECORD_PLAN_ENV)
+        && !record_path.is_empty()
+    {
+        crate::engine::direct_build::maybe_record_invocation(
+            Path::new(&record_path),
+            program,
+            args,
+        );
+    }
+    code
+}
+
+/// Execute a previously recorded rustc unit directly in-process (used by the
+/// Zero-Cargo direct build driver). Tries the CAS store first and falls back to
+/// running `rustc` under the jobserver permit, rendering rustc JSON diagnostics
+/// cleanly for human stderr.
+pub fn run_recorded(
+    settings: &Settings,
+    program: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    env: &Env,
+) -> i32 {
+    if settings.disabled || is_probe_call(args) {
+        return run_permitted_in(
+            program,
+            args,
+            cwd,
+            env,
+            None,
+            StderrMode::RenderRustcJson,
+        );
+    }
+    match execute::run_in(
+        settings,
+        program,
+        args,
+        cwd.to_path_buf(),
+        env.clone(),
+        true,
+        StderrMode::RenderRustcJson,
+    ) {
+        Some(code) => code,
+        None => {
+            let permit = jobserver::acquire(settings, args);
+            tracing::debug!("rustc start");
+            let code = run_permitted_in(
+                program,
+                args,
+                cwd,
+                env,
+                Some(&permit),
+                StderrMode::RenderRustcJson,
+            );
             tracing::debug!("rustc end");
             code
         }

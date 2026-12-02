@@ -406,6 +406,16 @@ fn legacy_ns_cross_build(args: &[OsString]) -> bool {
 fn forward_cargo(verb: &str, args: ForwardCargoArgs, separator: bool) -> Result<u8> {
     use anyhow::Context;
 
+    // Zero-Cargo native driver for plain `ns build` and `ns run` (Tier 0 no-op
+    // certificate + Tier 1 direct in-process DAG rebuild with `.rmeta` early
+    // cutoff). Declines `--lazy*`, `--split-link`, `--help`, custom
+    // `--message-format`, or ambiguous `ns run` targets by returning `None`.
+    if matches!(verb, "build" | "run")
+        && let Some(code) = crate::engine::direct_build::run(verb, &args.args, separator)?
+    {
+        return Ok(code);
+    }
+
     let mut cmd = crate::dev::cargo_runner::cargo_command();
     cmd.arg(verb);
     let mut forwarded = args.args.into_iter().peekable();

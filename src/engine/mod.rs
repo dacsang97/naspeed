@@ -7,6 +7,7 @@ pub mod action;
 pub mod action_key;
 pub mod action_result;
 pub mod digest_memo;
+pub mod direct_build;
 pub mod graph;
 pub mod output_view;
 pub mod protocol;
