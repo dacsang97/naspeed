@@ -21,6 +21,36 @@ pub const DEFAULT_MIN_FREE_DISK_PCT: f64 = 10.0;
 /// Workspace crates whose outputs exceed this are not stored: a big crate
 /// rebuilt on every save pins a fresh copy per save and almost never hits.
 pub const DEFAULT_WORKSPACE_CACHE_MAX_ENTRY_MB: u64 = 256;
+/// Executables (binaries, test harnesses) bigger than this, debug info
+/// included, are linked but not stored. Each executable unit keeps only its
+/// newest entry, so this bounds one entry, not the edit loop's churn.
+pub const DEFAULT_EXECUTABLE_CACHE_MAX_ENTRY_MB: u64 = 1024;
+/// How long a wrapper waits for a peer to answer a lookup (manifest and
+/// entry) before it compiles locally; a peer that misses it is skipped for a
+/// minute like an unreachable one.
+pub const DEFAULT_REMOTE_WAIT_MS: u64 = 500;
+
+/// Which executable entries (binaries, test harnesses) `cache export` takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ExportExecutables {
+    /// Never: libraries and build scripts only.
+    No,
+    /// After every other entry, with whatever room the cap leaves.
+    Fill,
+    /// Like any other entry, most recently used first.
+    Yes,
+}
+
+impl ExportExecutables {
+    pub fn parse(v: &str) -> Option<ExportExecutables> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "no" | "false" | "0" | "never" => Some(ExportExecutables::No),
+            "fill" | "last" => Some(ExportExecutables::Fill),
+            "yes" | "true" | "1" | "always" => Some(ExportExecutables::Yes),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CowMode {
@@ -55,11 +85,28 @@ pub struct Settings {
     pub workspace_cache_max_entry_mb: u64,
     /// Cache workspace members and path dependencies (keyed per source file).
     pub workspace_cache: bool,
+    /// Cache linked executables: binaries and test harnesses (keyed on
+    /// everything the link reads, see `wrapper::link_inputs`).
+    pub executable_cache: bool,
+    /// Executables whose outputs total more than this many MiB are linked
+    /// but not stored. 0 removes the limit.
+    pub executable_cache_max_entry_mb: u64,
+    /// Use verified local ActionResults for workspace libraries.
+    pub rust_action_cache: bool,
     /// Peer stores (`naspeed cache serve`, e.g. over Tailscale) asked on a
     /// local miss, in order.
     pub remotes: Vec<String>,
     /// Bearer token for peers; read only when a peer is contacted.
     pub remote_token_file: PathBuf,
+    /// Bound on a peer lookup before compiling locally (see
+    /// `DEFAULT_REMOTE_WAIT_MS`). Object downloads get their own budget.
+    pub remote_wait_ms: u64,
+    /// CI: a peer that cannot be asked (down, too slow, bad data) fails the
+    /// compile instead of falling back to a local build. Clean misses still
+    /// compile.
+    pub remote_required: bool,
+    /// Executable entries in `cache export`.
+    pub export_executables: ExportExecutables,
     /// After a workspace crate is restored from the store, rebuild its
     /// incremental state in the background so the next edit is incremental.
     pub warm_incremental: bool,
@@ -125,7 +172,7 @@ impl Settings {
         settings
     }
 
-    fn from_doc(config_dir: PathBuf, doc: &DocumentMut) -> Settings {
+    pub(crate) fn from_doc(config_dir: PathBuf, doc: &DocumentMut) -> Settings {
         let stores = doc
             .get("stores")
             .and_then(|v| v.as_array())
@@ -193,8 +240,40 @@ impl Settings {
                 .get("workspace_cache")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true),
+            executable_cache: doc
+                .get("executable_cache")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+            executable_cache_max_entry_mb: int("executable_cache_max_entry_mb")
+                .map(|n| n.max(0) as u64)
+                .unwrap_or(DEFAULT_EXECUTABLE_CACHE_MAX_ENTRY_MB),
+            rust_action_cache: doc
+                .get("rust_action_cache")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
             remotes,
             remote_token_file,
+            remote_wait_ms: int("remote_wait_ms")
+                .map(|n| n.max(0) as u64)
+                .unwrap_or(DEFAULT_REMOTE_WAIT_MS),
+            remote_required: doc
+                .get("remote_required")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            export_executables: doc
+                .get("export_executables")
+                .and_then(|v| {
+                    v.as_str().and_then(ExportExecutables::parse).or_else(|| {
+                        v.as_bool().map(|b| {
+                            if b {
+                                ExportExecutables::Yes
+                            } else {
+                                ExportExecutables::No
+                            }
+                        })
+                    })
+                })
+                .unwrap_or(ExportExecutables::Fill),
             warm_incremental: doc
                 .get("warm_incremental")
                 .and_then(|v| v.as_bool())
@@ -245,8 +324,36 @@ impl Settings {
         if let Ok(v) = std::env::var("NASPEED_WORKSPACE_CACHE") {
             self.workspace_cache = !(v == "0" || v == "false");
         }
+        if let Ok(v) = std::env::var("NASPEED_EXECUTABLE_CACHE") {
+            self.executable_cache = !(v == "0" || v == "false");
+        }
+        if let Some(n) = std::env::var("NASPEED_EXECUTABLE_CACHE_MAX_ENTRY_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            self.executable_cache_max_entry_mb = n;
+        }
+        if std::env::var_os("NASPEED_RUST_ACTION_CACHE").is_some() {
+            self.rust_action_cache = env_flag("NASPEED_RUST_ACTION_CACHE");
+        }
         if let Ok(v) = std::env::var("NASPEED_WARM_INCREMENTAL") {
             self.warm_incremental = !(v == "0" || v == "false");
+        }
+        if let Some(n) = std::env::var("NASPEED_REMOTE_WAIT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            self.remote_wait_ms = n;
+        }
+        if std::env::var_os("NASPEED_REMOTE_REQUIRED").is_some() {
+            self.remote_required = env_flag("NASPEED_REMOTE_REQUIRED");
+        }
+        if let Some(v) = std::env::var("NASPEED_EXPORT_EXECUTABLES")
+            .ok()
+            .as_deref()
+            .and_then(ExportExecutables::parse)
+        {
+            self.export_executables = v;
         }
         // Comma-separated; empty turns peers off for this shell.
         if let Ok(v) = std::env::var("NASPEED_REMOTES") {
@@ -311,7 +418,12 @@ store_cap_gb = 12.5
 cow_mode = "copy"
 min_free_disk_pct = 15
 workspace_cache_max_entry_mb = 64
+executable_cache = false
+executable_cache_max_entry_mb = 300
 remotes = ["http://buildbox:7878"]
+remote_wait_ms = 250
+remote_required = true
+export_executables = "no"
 "#
         .parse()
         .unwrap();
@@ -323,8 +435,25 @@ remotes = ["http://buildbox:7878"]
         assert_eq!(s.cow_mode, CowMode::Copy);
         assert_eq!(s.min_free_disk_pct, 15.0);
         assert_eq!(s.workspace_cache_max_entry_mb, 64);
+        assert!(!s.executable_cache);
+        assert_eq!(s.executable_cache_max_entry_mb, 300);
         assert_eq!(s.remotes, vec!["http://buildbox:7878".to_string()]);
         assert_eq!(s.remote_token_file, PathBuf::from("/tmp/x/remote.token"));
+        assert_eq!(s.remote_wait_ms, 250);
+        assert!(s.remote_required);
+        assert_eq!(s.export_executables, ExportExecutables::No);
+        let defaults = Settings::from_doc(PathBuf::from("/tmp/x"), &DocumentMut::new());
+        assert_eq!(defaults.remote_wait_ms, DEFAULT_REMOTE_WAIT_MS);
+        assert!(!defaults.remote_required);
+        assert_eq!(defaults.export_executables, ExportExecutables::Fill);
+        for (text, want) in [
+            ("fill", Some(ExportExecutables::Fill)),
+            ("YES", Some(ExportExecutables::Yes)),
+            ("0", Some(ExportExecutables::No)),
+            ("sometimes", None),
+        ] {
+            assert_eq!(ExportExecutables::parse(text), want, "{text}");
+        }
     }
 
     #[test]
@@ -338,6 +467,11 @@ remotes = ["http://buildbox:7878"]
         assert_eq!(
             s.workspace_cache_max_entry_mb,
             DEFAULT_WORKSPACE_CACHE_MAX_ENTRY_MB
+        );
+        assert!(s.executable_cache);
+        assert_eq!(
+            s.executable_cache_max_entry_mb,
+            DEFAULT_EXECUTABLE_CACHE_MAX_ENTRY_MB
         );
     }
 

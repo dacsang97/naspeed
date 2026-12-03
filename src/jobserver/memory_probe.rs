@@ -1,6 +1,6 @@
 //! Raw memory readings from the OS: how much memory a new rustc can get
-//! without swapping, whether the kernel reports memory pressure, total RAM,
-//! and the resident size of a running process. Read directly instead of
+//! without swapping, whether the kernel reports memory pressure, how much has
+//! been swapped out, total RAM, and the resident size of a running process. Read directly instead of
 //! through `sysinfo` to control exactly which metric is used.
 //!
 //! "Available" deliberately excludes memory the OS can only reclaim by
@@ -62,9 +62,19 @@ mod imp {
     }
 
     /// The kernel's own verdict, the one Activity Monitor's memory pressure
-    /// graph shows: 1 normal, 2 warning, 4 critical.
+    /// graph shows: 1 normal, 2 warning, 4 critical. Only critical counts:
+    /// "warning" stays on for hours on a Mac with a lot of swap in use, even
+    /// while nothing is being swapped out, and holding every build to one
+    /// rustc for that cost a cold build 1556 s of waiting. Whether memory is
+    /// being pushed to swap right now is read from `swapped_out_bytes`.
     pub fn under_pressure() -> bool {
-        sysctl_by_name::<i32>(c"kern.memorystatus_vm_pressure_level").is_some_and(|l| l >= 2)
+        sysctl_by_name::<i32>(c"kern.memorystatus_vm_pressure_level").is_some_and(|l| l >= 4)
+    }
+
+    /// Bytes written to swap since boot.
+    pub fn swapped_out_bytes() -> Option<u64> {
+        let (s, page) = vm_stats()?;
+        Some(s.swapouts.saturating_mul(page))
     }
 
     pub fn process_rss_bytes(pid: u32) -> Option<u64> {
@@ -109,6 +119,19 @@ mod imp {
             .is_some_and(|avg| avg >= super::PSI_PRESSURE_AVG10)
     }
 
+    /// Bytes written to swap since boot (`pswpout` pages).
+    pub fn swapped_out_bytes() -> Option<u64> {
+        let text = std::fs::read_to_string("/proc/vmstat").ok()?;
+        let pages: u64 = text
+            .lines()
+            .find_map(|l| l.strip_prefix("pswpout "))?
+            .trim()
+            .parse()
+            .ok()?;
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        (page > 0).then(|| pages * page as u64)
+    }
+
     pub fn process_rss_bytes(pid: u32) -> Option<u64> {
         let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
         let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
@@ -145,6 +168,10 @@ mod imp {
     /// No cheap pressure signal; the available count carries the decision.
     pub fn under_pressure() -> bool {
         false
+    }
+
+    pub fn swapped_out_bytes() -> Option<u64> {
+        None
     }
 
     /// (current working set, peak working set) of a process.
@@ -188,6 +215,9 @@ mod imp {
     pub fn under_pressure() -> bool {
         false
     }
+    pub fn swapped_out_bytes() -> Option<u64> {
+        None
+    }
     pub fn process_rss_bytes(_pid: u32) -> Option<u64> {
         None
     }
@@ -195,7 +225,7 @@ mod imp {
 
 #[cfg(windows)]
 pub use imp::child_working_set;
-pub use imp::{available_bytes, process_rss_bytes, total_bytes, under_pressure};
+pub use imp::{available_bytes, process_rss_bytes, swapped_out_bytes, total_bytes, under_pressure};
 
 /// Linux PSI `some avg10` (percent) at or above which memory counts as
 /// under pressure.
@@ -228,6 +258,9 @@ mod tests {
     fn reports_some_memory() {
         assert!(available_bytes().is_some_and(|b| b > 0) || cfg!(windows));
         assert!(total_bytes().expect("total memory") > 16 * 1024 * 1024);
+        assert!(
+            swapped_out_bytes().is_some() || !cfg!(any(target_os = "macos", target_os = "linux"))
+        );
     }
 
     #[test]

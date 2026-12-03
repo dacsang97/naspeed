@@ -58,7 +58,10 @@ release exists.
 2. Backs up `~/.cargo/config.toml` into `~/.config/naspeed/backups/`. The first
    backup, `config.toml.before-naspeed`, is never overwritten.
 3. Edits the config with comments kept: sets `build.rustc-wrapper` to the
-   installed binary and `build.jobs = 4`, and removes `SCCACHE_*` from `[env]`.
+   installed binary, and removes `SCCACHE_*` from `[env]`. It writes no
+   `build.jobs` (memory admission decides how many rustc run) unless you pass
+   `--jobs N`. A `build.jobs` you set yourself is kept; a `jobs = 4` written by
+   an older setup is removed (`uninstall` still restores your original).
    `build.incremental = false` stays unless you pass `--enable-incremental`.
    `--deps-debug line-tables-only` writes
    `[profile.dev.package."*"] debug = "line-tables-only"`, which makes

@@ -278,40 +278,180 @@ pub fn sweep_profile(
             }
         }
     }
-    sweep_incremental(&profile.join("incremental"), dry_run, &mut stats);
+    sweep_incremental(&profile.join("incremental"), max_age, dry_run, &mut stats);
+    sweep_split_cache(
+        &profile.join("deps").join(".naspeed-split"),
+        max_age,
+        dry_run,
+        &mut stats,
+    );
+    sweep_check_dirs(profile, dry_run, &mut stats);
     Ok(stats)
 }
 
-/// Keep only the newest session (`s-…` dir and its `.lock`) per crate.
-fn sweep_incremental(dir: &Path, dry_run: bool, stats: &mut SweepStats) {
+/// Remove stale split-link dependency bundle dylibs (`.naspeed-split/`)
+/// older than `max_age` (or keeping only the newest 4 bundles).
+fn sweep_split_cache(dir: &Path, max_age: Option<Duration>, dry_run: bool, stats: &mut SweepStats) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut dylibs: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".dylib") {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        dylibs.push((mtime, entry.path()));
+    }
+    dylibs.sort();
+    // Always keep the newest 2 split-link bundles; remove older ones past max_age
+    // or excess beyond 4.
+    let now = SystemTime::now();
+    let keep_recent = 2usize;
+    let max_bundles = 4usize;
+    let total = dylibs.len();
+    for (idx, (mtime, path)) in dylibs.into_iter().enumerate() {
+        let from_newest = total - 1 - idx;
+        if from_newest < keep_recent {
+            continue;
+        }
+        let expired =
+            max_age.is_some_and(|age| now.duration_since(mtime).is_ok_and(|elapsed| elapsed > age));
+        if from_newest >= max_bundles || expired {
+            remove(&path, dry_run, stats);
+            let files_manifest = path.with_extension("files");
+            if files_manifest.exists() {
+                remove(&files_manifest, dry_run, stats);
+            }
+        }
+    }
+}
+
+/// A check-mode dir older than this was left by a check that died.
+const STALE_CHECK_DIR: Duration = Duration::from_secs(3600);
+
+/// Remove check-mode dirs (`NASPEED_CHECK`) a crashed wrapper left in the
+/// profile dir or above it inside the target dir.
+fn sweep_check_dirs(profile: &Path, dry_run: bool, stats: &mut SweepStats) {
+    use crate::wrapper::check_executable::{CHECK_DIR_PREFIX, check_dir_parents};
+    for parent in check_dir_parents(profile) {
+        let Ok(rd) = std::fs::read_dir(parent) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let stale = entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(CHECK_DIR_PREFIX)
+                && entry.file_type().is_ok_and(|t| t.is_dir())
+                && entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| SystemTime::now().duration_since(t).ok())
+                    .is_some_and(|age| age > STALE_CHECK_DIR);
+            if stale {
+                remove(&entry.path(), dry_run, stats);
+            }
+        }
+    }
+}
+
+/// Derive rustc's session lock file name from a session dir name:
+/// `s-<time>-<rand>-<svh>` (or `s-<time>-<rand>-working`) -> `s-<time>-<rand>.lock`.
+fn incremental_session_lock(session: &Path) -> Option<PathBuf> {
+    let name = session.file_name()?.to_str()?;
+    let (prefix, _) = name.rsplit_once('-')?;
+    if !prefix.starts_with("s-") {
+        return None;
+    }
+    Some(session.with_file_name(format!("{prefix}.lock")))
+}
+
+/// Keep only the newest session (`s-…` dir and its `.lock`) per crate,
+/// remove orphaned `s-*.lock` files, and remove whole stale `<crate>-<hash>`
+/// incremental dirs whose newest session is older than `max_age` or
+/// superseded by a newer `<crate>-<hash>` dir.
+fn sweep_incremental(dir: &Path, max_age: Option<Duration>, dry_run: bool, stats: &mut SweepStats) {
     let Ok(crates) = std::fs::read_dir(dir) else {
         return;
     };
+    let now = SystemTime::now();
+    // Track newest mtime per `<crate>` prefix across `<crate>-<hash>` dirs so
+    // superseded variants older than `max_age` (or older than 24h when a newer
+    // variant of the same crate exists) are reclaimed.
+    let mut by_crate: HashMap<String, Vec<(SystemTime, PathBuf)>> = HashMap::new();
     for krate in crates.flatten() {
-        let Ok(rd) = std::fs::read_dir(krate.path()) else {
+        let kpath = krate.path();
+        let Ok(rd) = std::fs::read_dir(&kpath) else {
             continue;
         };
-        let mut sessions: Vec<(SystemTime, PathBuf)> = rd
-            .flatten()
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            .filter(|e| e.file_name().to_string_lossy().starts_with("s-"))
-            .map(|e| {
-                (
-                    e.metadata()
-                        .and_then(|m| m.modified())
-                        .unwrap_or(SystemTime::UNIX_EPOCH),
-                    e.path(),
-                )
-            })
-            .collect();
+        let mut sessions: Vec<(SystemTime, PathBuf)> = Vec::new();
+        let mut locks: Vec<PathBuf> = Vec::new();
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if e.file_type().is_ok_and(|t| t.is_dir()) && name.starts_with("s-") {
+                let mtime = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                sessions.push((mtime, e.path()));
+            } else if e.file_type().is_ok_and(|t| t.is_file())
+                && name.starts_with("s-")
+                && name.ends_with(".lock")
+            {
+                locks.push(e.path());
+            }
+        }
         sessions.sort();
-        sessions.pop();
+        let kept = sessions.pop();
+        let kept_lock = kept.as_ref().and_then(|(_, s)| incremental_session_lock(s));
         for (_, session) in sessions {
             remove(&session, dry_run, stats);
             stats.incremental_sessions_removed += 1;
-            let lock = session.with_extension("lock");
-            if lock.exists() {
+            if let Some(lock) = incremental_session_lock(&session)
+                && lock.exists()
+            {
                 remove(&lock, dry_run, stats);
+            }
+        }
+        // Remove any orphaned `s-*.lock` whose matching session dir is gone.
+        for lock in locks {
+            if kept_lock.as_ref() != Some(&lock) && lock.exists() {
+                remove(&lock, dry_run, stats);
+            }
+        }
+        let newest = kept.map(|(t, _)| t).unwrap_or(SystemTime::UNIX_EPOCH);
+        let dir_name = krate.file_name().to_string_lossy().into_owned();
+        if let Some((prefix, _)) = dir_name.rsplit_once('-') {
+            by_crate
+                .entry(prefix.to_owned())
+                .or_default()
+                .push((newest, kpath));
+        }
+    }
+    for (_, mut variants) in by_crate {
+        variants.sort();
+        // Always keep the newest variant unless it itself exceeds `max_age`.
+        if let Some((newest_mtime, newest_path)) = variants.pop()
+            && max_age.is_some_and(|age| now.duration_since(newest_mtime).is_ok_and(|e| e > age))
+        {
+            remove(&newest_path, dry_run, stats);
+            stats.incremental_sessions_removed += 1;
+        }
+        // Older superseded `<crate>-<hash>` variants: reclaim once older than
+        // 24h (or `max_age` if shorter).
+        let superseded_age = max_age
+            .map(|a| a.min(Duration::from_secs(24 * 3600)))
+            .unwrap_or(Duration::from_secs(24 * 3600));
+        for (mtime, path) in variants {
+            if now.duration_since(mtime).is_ok_and(|e| e > superseded_age) {
+                remove(&path, dry_run, stats);
+                stats.incremental_sessions_removed += 1;
             }
         }
     }
@@ -532,6 +672,32 @@ mod tests {
             profile.join("build/a").exists(),
             "the package still has a unit"
         );
+    }
+
+    #[test]
+    fn stale_check_dirs_are_removed_inside_the_target_dir_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let target = ws.join("target");
+        let profile = target.join("debug");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(target.join("CACHEDIR.TAG"), b"Signature").unwrap();
+        let old = filetime::FileTime::from_system_time(SystemTime::now() - 2 * STALE_CHECK_DIR);
+        let make = |p: PathBuf, backdate: bool| {
+            std::fs::create_dir_all(&p).unwrap();
+            if backdate {
+                filetime::set_file_mtime(&p, old).unwrap();
+            }
+            p
+        };
+        let in_profile = make(profile.join(".nck0a1b2c"), true);
+        let in_target = make(target.join(".nck3d4e5f6a7b"), true);
+        let running = make(profile.join(".nck9f8e7d"), false);
+        let in_workspace = make(ws.join(".nck112233"), true);
+        sweep_profile(&profile, false, None).unwrap();
+        assert!(!in_profile.exists() && !in_target.exists());
+        assert!(running.exists(), "a check still running keeps its dir");
+        assert!(in_workspace.exists(), "nothing outside the target dir");
     }
 
     #[test]

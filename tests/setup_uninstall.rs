@@ -103,7 +103,8 @@ fn setup_then_uninstall_is_byte_identical() {
         Some(bin(&h).to_string_lossy().as_ref()),
         "{cfg}"
     );
-    assert!(cfg.contains("jobs = 4"));
+    // The owner's `jobs` wins; setup writes none by default.
+    assert!(cfg.contains("jobs = 2"), "{cfg}");
     assert!(
         cfg.contains("incremental = false"),
         "incremental kept off by default"
@@ -165,6 +166,40 @@ fn second_setup_keeps_first_backup_and_is_idempotent() {
     assert_eq!(backups, 2, "first backup + one timestamped backup");
     h.naspeed(&["uninstall"]);
     assert_eq!(h.config_text().unwrap(), ORIGINAL);
+}
+
+#[test]
+fn explicit_jobs_is_written_and_a_later_default_setup_removes_it() {
+    let h = Home::new(Some(ORIGINAL));
+    let store = h.store.to_str().unwrap().to_owned();
+    h.naspeed(&["setup", "--store", &store, "--jobs", "4"]);
+    assert!(h.config_text().unwrap().contains("jobs = 4"));
+    // Setup without `--jobs` (as after upgrading from a version that wrote 4
+    // by default) removes the `jobs` it wrote, so cargo runs one job per core
+    // and memory admission decides; uninstall still restores the original.
+    let out = h.setup();
+    assert!(out.contains("cargo config updated"), "{out}");
+    let cfg = h.config_text().unwrap();
+    assert!(!cfg.contains("jobs"), "{cfg}");
+    // The owner's value comes back (re-added at the end of `[build]`).
+    h.naspeed(&["uninstall"]);
+    let cfg = h.config_text().unwrap();
+    assert!(cfg.contains("jobs = 2"), "{cfg}");
+    assert_eq!(rustc_wrapper(&cfg).as_deref(), Some("sccache"), "{cfg}");
+
+    // A `jobs` the owner set after setup is theirs: kept.
+    let h = Home::new(Some(ORIGINAL));
+    let store = h.store.to_str().unwrap().to_owned();
+    h.naspeed(&["setup", "--store", &store, "--jobs", "4"]);
+    let edited = h.config_text().unwrap().replace("jobs = 4", "jobs = 6");
+    std::fs::write(h.cargo_home.join("config.toml"), edited).unwrap();
+    h.setup();
+    assert!(h.config_text().unwrap().contains("jobs = 6"));
+
+    // No config at all: no `jobs` is written.
+    let h = Home::new(None);
+    h.setup();
+    assert!(!h.config_text().unwrap().contains("jobs"));
 }
 
 #[test]

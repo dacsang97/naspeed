@@ -105,13 +105,22 @@ pub fn run(args: SetupArgs) -> Result<u8> {
         ..SetupState::default()
     });
 
-    let mut edits = vec![
-        Edit::Set(
-            key(&["build", "rustc-wrapper"]),
-            toml_edit::Value::from(bin.to_string_lossy().as_ref()).to_string(),
-        ),
-        Edit::Set(key(&["build", "jobs"]), args.jobs.to_string()),
-    ];
+    let mut edits = vec![Edit::Set(
+        key(&["build", "rustc-wrapper"]),
+        toml_edit::Value::from(bin.to_string_lossy().as_ref()).to_string(),
+    )];
+    // Parallelism is decided by memory admission, not a fixed `jobs`: only
+    // an explicit `--jobs` is written. A `jobs` an earlier setup wrote (4 by
+    // default) and nobody changed since is removed; uninstall still puts the
+    // owner's original back. A `jobs` the owner set is left alone.
+    let jobs_key = key(&["build", "jobs"]);
+    match args.jobs {
+        Some(jobs) => edits.push(Edit::Set(jobs_key, jobs.to_string())),
+        None if cargo_config::still_ours(&doc, &jobs_key, &state) => {
+            edits.push(Edit::Remove(jobs_key))
+        }
+        None => {}
+    }
     if args.enable_incremental {
         edits.push(Edit::Remove(key(&["build", "incremental"])));
         state.incremental_note = None;
@@ -193,7 +202,10 @@ pub fn run(args: SetupArgs) -> Result<u8> {
     } else {
         crate::ui_info!("cargo config already set"; path = cfg_path.display());
     }
-    crate::ui_info!("rustc slots"; machine_wide = Settings::load().slots, build_jobs = args.jobs);
+    let build_jobs = cargo_config::get(&doc, &key(&["build", "jobs"]))
+        .unwrap_or_else(|| "cargo default (one per core)".to_owned());
+    crate::ui_info!("rustc slots"; machine_wide = Settings::load().slots, build_jobs = build_jobs,
+        admission = "by memory");
     if let Some(note) = &state.incremental_note {
         crate::ui_info!(note);
     }

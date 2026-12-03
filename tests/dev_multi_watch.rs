@@ -291,7 +291,8 @@ fn selected_bins_restart_by_dependency_and_environment_without_losing_old_apps()
     let build_log = std::fs::read_to_string(logs.join("build.log")).unwrap();
     assert!(api_log.contains("api pid"));
     assert!(worker_log.contains("worker pid"));
-    assert!(build_log.contains("checking"));
+    assert!(build_log.contains("building"));
+    assert!(!build_log.contains("Checking "), "a cargo check pass ran");
     assert!(!format!("{api_log}{worker_log}{build_log}").contains('\x1b'));
     assert!(dev.log().contains("[api] api pid"));
     assert!(dev.log().contains("[worker] worker pid"));
@@ -311,14 +312,20 @@ fn selected_bins_restart_by_dependency_and_environment_without_losing_old_apps()
     )
     .unwrap();
     let mut failed = DevSession::start(&failed_ws, &failed_store, &["--no-tui", "--bin", "api"]);
-    failed.wait_log("[ns] check failed:", 1, WAIT);
+    // A broken startup is reported by the build itself (no check pass).
+    failed.wait_log("[ns] build failed:", 1, WAIT);
+    assert!(
+        failed.log().contains("unclosed delimiter"),
+        "{}",
+        failed.log()
+    );
     assert!(!failed.log().contains("started api (pid"));
     assert!(http_body().is_none());
     failed.stop();
     assert!(!failed_ws.join("target/ns-dev").exists());
     assert!(
         port_owner().is_empty(),
-        "failed initial check leaked port: {}",
+        "failed initial build leaked port: {}",
         port_owner()
     );
 }

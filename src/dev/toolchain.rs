@@ -65,6 +65,21 @@ impl DevToolchain {
         }
     }
 
+    pub fn cargo_project(&self) -> Option<&Project> {
+        match self {
+            DevToolchain::Cargo(cargo) => Some(&cargo.project),
+            DevToolchain::Go(_) => None,
+        }
+    }
+
+    pub fn reload_cargo(&mut self) -> Result<()> {
+        if let DevToolchain::Cargo(cargo) = self {
+            let root = cargo.project.graph.root.clone();
+            cargo.project = Project::load(&root)?;
+        }
+        Ok(())
+    }
+
     pub fn go(&self) -> Option<&GoDev> {
         match self {
             DevToolchain::Go(go) => Some(go),

@@ -5,9 +5,15 @@
 //! ```text
 //! GET|HEAD|PUT /v1/manifests/<tier1>   Manifest JSON
 //! GET|HEAD|PUT /v1/entries/<key>       Entry JSON
-//! GET|HEAD|PUT /v1/objects/<blake3>    raw object bytes
-//! GET          /v1/info                {"naspeed": version, "key_version": …}
+//! GET|HEAD|PUT /v1/objects/<blake3>    object bytes; zstd when negotiated
+//! GET          /v1/info                {"naspeed": version, "key_version": …,
+//!                                       "encodings": ["zstd"]}
 //! ```
+//!
+//! Object bodies are zstd-compressed only between peers that both say so
+//! (`Accept-Encoding: zstd` on a GET; `encodings` in `/v1/info` before a
+//! compressed PUT), so older clients and servers keep exchanging raw bytes.
+//! See [`compression`].
 //!
 //! Trust: a peer is trusted for what an entry *means* (nothing can check
 //! that an rlib matches its key). What
@@ -15,6 +21,7 @@
 //! must parse, match their key and only name paths inside the out dir, and
 //! every object is blake3-verified before it enters a store.
 
+pub mod compression;
 pub mod peer_client;
 pub mod peer_server;
 
@@ -27,6 +34,7 @@ use anyhow::{Result, bail};
 use crate::store::path_placeholders::{CARGO_HOME_TOKEN, PROFILE_TOKEN, WORKSPACE_TOKEN};
 use crate::store::{ENTRY_VERSION, Entry, Manifest};
 use crate::wrapper::cache_key::FILE_DEP;
+use crate::wrapper::link_inputs::{LINK_DEP, check_shared_link_dep};
 
 /// More env/file deps than any real crate has; bounds the work a manifest
 /// from a peer can make a wrapper do.
@@ -104,22 +112,35 @@ pub fn validate_entry(entry: &Entry, key: &str, tier1: Option<&str>) -> Result<(
 
 /// Check a manifest received from a peer: its file deps are hashed on this
 /// machine, so they must name files relative to the crate or under one of
-/// the placeholder roots, never an arbitrary absolute path like `/`.
+/// the placeholder roots, never an arbitrary absolute path like `/`. Link
+/// inputs (`link:`) stay inside their placeholder root, or are absolute
+/// library/object paths outside `/dev`, `/proc` and `/sys`
+/// (`link_inputs::check_shared_link_dep`).
 pub fn validate_manifest(manifest: &Manifest) -> Result<()> {
-    if manifest.env_deps.len() > MAX_MANIFEST_DEPS {
-        bail!("manifest lists {} deps", manifest.env_deps.len());
+    if manifest.variants.len() >= crate::store::MAX_MANIFEST_VARIANTS {
+        bail!("manifest lists {} variants", manifest.variants.len());
     }
-    for dep in &manifest.env_deps {
-        let Some(path) = dep.strip_prefix(FILE_DEP) else {
-            continue;
-        };
-        let rel = [PROFILE_TOKEN, CARGO_HOME_TOKEN, WORKSPACE_TOKEN]
-            .iter()
-            .find_map(|t| path.strip_prefix(t))
-            .map(|r| r.trim_start_matches('/'))
-            .unwrap_or(path);
-        if !is_inside(rel) {
-            bail!("manifest names file {path:?} outside the build");
+    for deps in manifest.all_env_deps() {
+        if deps.len() > MAX_MANIFEST_DEPS {
+            bail!("manifest lists {} deps", deps.len());
+        }
+        for dep in deps {
+            if let Some(encoded) = dep.strip_prefix(LINK_DEP) {
+                check_shared_link_dep(encoded)
+                    .map_err(|why| anyhow::anyhow!("manifest names link input {why}"))?;
+                continue;
+            }
+            let Some(path) = dep.strip_prefix(FILE_DEP) else {
+                continue;
+            };
+            let rel = [PROFILE_TOKEN, CARGO_HOME_TOKEN, WORKSPACE_TOKEN]
+                .iter()
+                .find_map(|t| path.strip_prefix(t))
+                .map(|r| r.trim_start_matches('/'))
+                .unwrap_or(path);
+            if !is_inside(rel) {
+                bail!("manifest names file {path:?} outside the build");
+            }
         }
     }
     Ok(())
@@ -181,25 +202,49 @@ mod tests {
 
     #[test]
     fn manifest_file_deps_stay_inside_the_build() {
-        let ok = Manifest {
-            env_deps: vec![
-                "CARGO_PKG_NAME".into(),
-                "file:src/lib.rs".into(),
-                format!("file:{CARGO_HOME_TOKEN}/registry/src/x/lib.rs"),
-                format!("file:{PROFILE_TOKEN}/build/x/out/gen.rs"),
-            ],
-        };
+        let ok = Manifest::new(vec![
+            "CARGO_PKG_NAME".into(),
+            "file:src/lib.rs".into(),
+            format!("file:{CARGO_HOME_TOKEN}/registry/src/x/lib.rs"),
+            format!("file:{PROFILE_TOKEN}/build/x/out/gen.rs"),
+        ]);
         validate_manifest(&ok).unwrap();
         for bad in ["file:/", "file:../../etc/passwd", "file:/etc/passwd"] {
-            let m = Manifest {
-                env_deps: vec![bad.into()],
-            };
+            let m = Manifest::new(vec![bad.into()]);
             assert!(validate_manifest(&m).is_err(), "{bad}");
         }
-        let m = Manifest {
-            env_deps: vec![format!("file:{WORKSPACE_TOKEN}/../x")],
-        };
+        let m = Manifest::new(vec![format!("file:{WORKSPACE_TOKEN}/../x")]);
         assert!(validate_manifest(&m).is_err());
+    }
+
+    #[test]
+    fn manifest_link_inputs_stay_inside_or_name_libraries() {
+        let link = |p: &str| Manifest::new(vec![format!("{LINK_DEP}{p}")]);
+        for ok in [
+            format!("{PROFILE_TOKEN}/deps/liba-1.rlib"),
+            format!("{PROFILE_TOKEN}/build/z-1/out/libz.a"),
+            format!("{WORKSPACE_TOKEN}/link/memory.x"),
+            format!("{CARGO_HOME_TOKEN}/registry/src/x/exports.txt"),
+            "/opt/homebrew/opt/openssl@3/lib/libssl.a".to_owned(),
+            "/usr/lib/x86_64-linux-gnu/libz.so.1.2.13".to_owned(),
+        ] {
+            validate_manifest(&link(&ok)).unwrap_or_else(|e| panic!("{ok}: {e:#}"));
+        }
+        for bad in [
+            "/dev/zero".to_owned(),
+            "/dev/fd/0.a".to_owned(),
+            "/proc/self/mem.so".to_owned(),
+            format!("{PROFILE_TOKEN}/../../../../Users/x/.ssh/id_ed25519"),
+            format!("{WORKSPACE_TOKEN}/../x.a"),
+            PROFILE_TOKEN.to_owned(),
+            format!("/opt/{PROFILE_TOKEN}/libx.a"),
+            "/Users/x/.ssh/id_ed25519".to_owned(),
+            "/etc/passwd".to_owned(),
+            "/usr/lib/../../etc/libx.a".to_owned(),
+            "deps/liba.rlib".to_owned(),
+        ] {
+            assert!(validate_manifest(&link(&bad)).is_err(), "{bad}");
+        }
     }
 
     #[test]

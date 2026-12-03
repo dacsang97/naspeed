@@ -1,6 +1,12 @@
 //! `naspeed cache serve`: expose this machine's store to peers. Reads need
 //! no store lock (files are written by rename, objects are immutable); a
 //! push holds the shared lock like a wrapper so gc cannot run underneath.
+//!
+//! Object bodies are zstd-compressed on the fly for a client that sends
+//! `Accept-Encoding: zstd` (and when compression pays, see
+//! [`compression`]); anyone else gets the raw bytes with a `Content-Length`,
+//! as before. `/v1/info` lists `"encodings": ["zstd"]`, so a pushing client
+//! knows it may send `Content-Encoding: zstd` bodies.
 
 use std::io::{Read, Write};
 use std::net::SocketAddr;
@@ -10,6 +16,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow, bail};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
+use super::compression;
 use super::{is_hex_name, validate_entry, validate_manifest};
 use crate::store::usage_log::Record;
 use crate::store::{Entry, Manifest, Store};
@@ -139,6 +146,7 @@ fn handle(store: &Store, opts: &ServeOptions, mut req: Request) {
             "naspeed": env!("CARGO_PKG_VERSION"),
             "key_version": KEY_VERSION,
             "push": opts.allow_push,
+            "encodings": [compression::ENCODING],
         });
         let _ = req.respond(text(200, &body.to_string()));
         return;
@@ -159,7 +167,28 @@ fn handle(store: &Store, opts: &ServeOptions, mut req: Request) {
                     key: name.to_owned(),
                 });
             }
+            let mut file = file;
             let len = file.metadata().map(|m| m.len()).ok();
+            if method == Method::Get
+                && kind == Kind::Object
+                && let Some(len) = len
+                && header_lists(&req, "Accept-Encoding", compression::ENCODING)
+                && compression::worth_compressing(&mut file, len).unwrap_or(false)
+                && let Ok(body) = compression::encoder(file, len, compression::WIRE_LEVEL)
+            {
+                // Length unknown up front: tiny_http sends it chunked.
+                let mut resp = Response::new(StatusCode(200), Vec::new(), body, None, None);
+                resp.add_header(
+                    Header::from_bytes("Content-Encoding", compression::ENCODING)
+                        .expect("static header"),
+                );
+                let _ = req.respond(resp);
+                return;
+            }
+            let Ok(file) = std::fs::File::open(&path) else {
+                let _ = req.respond(text(404, "not found\n"));
+                return;
+            };
             let mut resp = Response::new(
                 StatusCode(200),
                 Vec::new(),
@@ -214,28 +243,19 @@ fn receive(store: &Store, kind: Kind, name: &str, req: &mut Request) -> Result<(
                 )?;
                 return Ok(());
             }
+            let zstd = header_lists(req, "Content-Encoding", compression::ENCODING);
             let tmp = store.tmp_path("push");
             let result = (|| -> Result<()> {
                 let mut file = std::fs::File::create(&tmp)?;
-                let mut hasher = blake3::Hasher::new();
-                let mut reader = req.as_reader().take(OBJECT_LIMIT + 1);
-                let mut buf = vec![0u8; 256 * 1024];
-                let mut got = 0u64;
-                loop {
-                    let n = reader.read(&mut buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                    got += n as u64;
-                    if got > OBJECT_LIMIT {
-                        bail!("object too large");
-                    }
-                    hasher.update(&buf[..n]);
-                    file.write_all(&buf[..n])?;
-                }
-                if hasher.finalize().to_hex().as_str() != name {
-                    bail!("content does not hash to {name}");
-                }
+                let mut body = req.as_reader().take(OBJECT_LIMIT + 1);
+                let mut reader: Box<dyn Read> = if zstd {
+                    Box::new(compression::decoder(&mut body)?)
+                } else {
+                    Box::new(&mut body)
+                };
+                // The object's size is not sent; the decompressed bytes are
+                // still capped (a zstd bomb stops at the limit) and hashed.
+                verify_unsized(&mut *reader, &mut file, name)?;
                 // No fsync, as for locally ingested objects: on macOS it is
                 // F_FULLFSYNC, which stalls (and can fail with EIO) on a busy
                 // disk; a torn object fails the size check on restore.
@@ -270,6 +290,33 @@ fn receive(store: &Store, kind: Kind, name: &str, req: &mut Request) -> Result<(
             store.write_entry(&entry)
         }
     }
+}
+
+/// Copy a pushed object of unknown size (at most `OBJECT_LIMIT` bytes) and
+/// check that it hashes to `name`.
+fn verify_unsized(reader: &mut dyn Read, out: &mut dyn Write, name: &str) -> Result<()> {
+    let (hash, got) = compression::copy_hashed(reader, out, OBJECT_LIMIT, &mut |_| Ok(()))?;
+    if got > OBJECT_LIMIT {
+        bail!("object too large");
+    }
+    if hash.to_hex().as_str() != name {
+        bail!("content does not hash to {name}");
+    }
+    Ok(())
+}
+
+/// True when header `field` lists `token` (comma-separated, any case, any
+/// `;q=` parameters ignored; `q=0` is not honoured, as no client sends it).
+fn header_lists(req: &Request, field: &'static str, token: &str) -> bool {
+    req.headers()
+        .iter()
+        .filter(|h| h.field.equiv(field))
+        .flat_map(|h| h.value.as_str().split(','))
+        .any(|v| {
+            v.split(';')
+                .next()
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case(token))
+        })
 }
 
 /// `tailscale ip -4`, trying the macOS app bundle when the CLI is not on PATH.

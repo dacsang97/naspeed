@@ -38,6 +38,9 @@ pub struct AppSettings {
     pub target: AppTarget,
     pub env_file: Option<PathBuf>,
     pub ports: Vec<u16>,
+    /// Demand-IR hot-patch selectors from `[dev.apps.<bin>].live`; the build
+    /// publishes patches and the running process applies them in place.
+    pub live: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -262,6 +265,7 @@ fn resolve_apps(
 ) -> Result<Vec<AppSettings>> {
     let mut used_ports = BTreeMap::new();
     let mut cli_args = (!cli_args.is_empty()).then_some(cli_args);
+    let mut live_bin: Option<String> = None;
     bins.into_iter()
         .map(|bin| {
             let override_cfg = cfg.apps.get(&bin);
@@ -282,12 +286,16 @@ fn resolve_apps(
                     bail!("port {port} is assigned to both {other} and {bin}");
                 }
             }
+            let live = override_cfg.and_then(|app| app.live.clone());
             let target = match override_cfg.and_then(|app| app.command.clone()) {
                 Some(argv) => {
                     if cli_args.is_some() {
                         bail!(
                             "arguments after -- cannot be used with external application {bin:?}"
                         );
+                    }
+                    if live.is_some() {
+                        bail!("[dev.apps.{bin}].live cannot be used with external application {bin:?}");
                     }
                     AppTarget::External {
                         argv,
@@ -307,11 +315,24 @@ fn resolve_apps(
                     }),
                 },
             };
+            if let Some(names) = &live {
+                if let Some(other) = &live_bin {
+                    bail!(
+                        "[dev.apps.{bin}].live conflicts with [dev.apps.{other}].live: one live app per ns dev"
+                    );
+                }
+                anyhow::ensure!(
+                    (1..=64).contains(&names.len()) && names.iter().all(|n| !n.is_empty()),
+                    "[dev.apps.{bin}].live names 1-64 Rust functions"
+                );
+                live_bin = Some(bin.clone());
+            }
             Ok(AppSettings {
                 bin,
                 target,
                 env_file: env_file.map(|path| root.join(path)),
                 ports,
+                live: live.map(|names| names.join(",")),
             })
         })
         .collect()

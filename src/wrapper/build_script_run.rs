@@ -34,9 +34,10 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use tracing::{info, warn};
 
-use super::cache_key::{Contents, FsContents, KeyHasher};
+use super::cache_key::{Contents, FsContents, TracedHasher};
 use super::cacheability::source_root;
 use super::execute::run_teed;
+use super::key_inputs::{self, KeyField, KeyRecord};
 use super::{Env, current_env, exit_code, extern_identity, toolchain_fingerprint};
 use crate::config::{Settings, cargo_home};
 use crate::setup::installed_binary;
@@ -204,12 +205,91 @@ struct Run<'a> {
     real: &'a Path,
     env: Env,
     manifest_dir: PathBuf,
+    source_root: PathBuf,
+    profile_dir: PathBuf,
     out_dir: PathBuf,
     store: Store,
     placeholders: Placeholders,
     tier1: String,
+    /// The fields `tier1` hashed, as `naspeed explain` shows them.
+    tier1_fields: Vec<KeyField>,
+    /// `key_inputs::unit_id` of this `OUT_DIR`, checkout-independent.
+    unit: String,
     cow_mode: crate::config::CowMode,
     min_free_disk_pct: f64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct HostToolsMemo {
+    created: u64,
+    xcode_link_mtime: u128,
+    cc_version: String,
+    tools: Vec<(String, String)>,
+}
+
+const HOST_TOOLS_MEMO_SECS: u64 = 3600;
+
+fn xcode_select_mtime() -> u128 {
+    #[cfg(target_os = "macos")]
+    {
+        std::fs::symlink_metadata("/var/db/xcode_select_link")
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0
+    }
+}
+
+fn host_tools_memoised(env: &Env, memo_dir: &Path) -> (String, Vec<(String, String)>) {
+    let mut key_h = blake3::Hasher::new();
+    key_h.update(b"host-tools-v1\0");
+    for var in ["CC", "PATH", "DEVELOPER_DIR", "SDKROOT"] {
+        key_h.update(var.as_bytes());
+        key_h.update(b"=");
+        if let Some(v) = env.get(var) {
+            key_h.update(v.as_bytes());
+        }
+        key_h.update(b"\0");
+    }
+    let memo_path = memo_dir
+        .join("host-tools")
+        .join(format!("{}.json", key_h.finalize().to_hex()));
+    let now = now_secs();
+    let xcode_mtime = xcode_select_mtime();
+    if let Ok(bytes) = std::fs::read(&memo_path)
+        && let Ok(m) = serde_json::from_slice::<HostToolsMemo>(&bytes)
+        && now.saturating_sub(m.created) < HOST_TOOLS_MEMO_SECS
+        && m.xcode_link_mtime == xcode_mtime
+    {
+        return (m.cc_version, m.tools);
+    }
+    let cc = cc_version(env);
+    let tools: Vec<(String, String)> = HOST_TOOLS
+        .iter()
+        .map(|t| ((*t).to_owned(), tool_identity(t, env)))
+        .collect();
+    if let Some(parent) = memo_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+        let tmp = parent.join(format!(".tmp.{}", std::process::id()));
+        if let Ok(bytes) = serde_json::to_vec(&HostToolsMemo {
+            created: now,
+            xcode_link_mtime: xcode_mtime,
+            cc_version: cc.clone(),
+            tools: tools.clone(),
+        }) && std::fs::write(&tmp, bytes).is_ok()
+        {
+            if std::fs::rename(&tmp, &memo_path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    (cc, tools)
 }
 
 fn tool_identity(name: &str, env: &Env) -> String {
@@ -261,15 +341,24 @@ pub fn rerun_inputs(stdout: &str) -> Vec<String> {
     out
 }
 
+/// An absolute path under some base that a `cargo:` directive mentions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AdvertisedPath {
+    path: PathBuf,
+    /// From `rustc-link-search`: a search dir, which rustc and the linker
+    /// skip when it does not exist, rather than a file someone reads.
+    link_search: bool,
+}
+
 /// Every absolute path under `base` a `cargo:` directive mentions, so a
 /// hit can check that what it is about to advertise actually came back.
 /// Tokens end at whitespace and quotes: build-script env paths are plain,
 /// and a path glued to flag syntax (e.g. `rustc-link-arg=-L<dir>`) simply
 /// fails to parse here, which only ever means a refused cache, not a bad
 /// hit.
-fn paths_in_directives(stdout: &str, base: &Path) -> Vec<PathBuf> {
+fn advertised_paths(stdout: &str, base: &Path) -> Vec<AdvertisedPath> {
     let base = base.to_string_lossy().into_owned();
-    let mut out = Vec::new();
+    let mut out: Vec<AdvertisedPath> = Vec::new();
     for line in stdout.lines() {
         let Some(rest) = line
             .strip_prefix("cargo::")
@@ -282,14 +371,23 @@ fn paths_in_directives(stdout: &str, base: &Path) -> Vec<PathBuf> {
         if rest.starts_with("warning") {
             continue;
         }
+        let link_search = rest.starts_with("rustc-link-search=");
         for (i, _) in rest.match_indices(&base) {
-            let end = rest[i..]
-                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'))
-                .map(|j| i + j)
+            let after_base = i + base.len();
+            let end = rest[after_base..]
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'') || (!cfg!(windows) && c == '\\')
+                })
+                .map(|j| after_base + j)
                 .unwrap_or(rest.len());
             let path = PathBuf::from(&rest[i..end]);
-            if path.starts_with(&base) && !out.contains(&path) {
-                out.push(path);
+            if !path.starts_with(&base) {
+                continue;
+            }
+            match out.iter_mut().find(|a| a.path == path) {
+                // Also read by something else: it has to exist.
+                Some(seen) => seen.link_search &= link_search,
+                None => out.push(AdvertisedPath { path, link_search }),
             }
         }
     }
@@ -309,16 +407,54 @@ fn path_covered(entry: &Entry, rel: &Path) -> bool {
         || entry.symlinks.iter().any(|(n, _)| captured(n))
 }
 
+fn entry_is_empty(entry: &Entry) -> bool {
+    entry.dirs.is_empty()
+        && entry.outputs.is_empty()
+        && entry.texts.is_empty()
+        && entry.symlinks.is_empty()
+}
+
 /// `OUT_DIR` paths `stdout`'s `cargo:` lines advertise that `entry` does
 /// not capture. Replayed as-is, a hit would hand cargo paths to files
 /// that are not there, so such entries are never served.
+///
+/// One exception: a `rustc-link-search` dir the script never created
+/// (boring-sys advertises `out/build/crypto/` while CMake puts
+/// `libcrypto.a` in `out/build/`). rustc and the linker skip a missing
+/// search dir, so restoring the entry without it reproduces the run
+/// exactly. The exception needs a non-empty capture: an emptied `OUT_DIR`
+/// (the failure this check exists for) loses every advertised path, and a
+/// capture of nothing at all is never trusted.
 fn uncovered_refs(entry: &Entry, stdout: &str, out_dir: &Path) -> Vec<PathBuf> {
-    paths_in_directives(stdout, out_dir)
+    let empty = entry_is_empty(entry);
+    advertised_paths(stdout, out_dir)
         .into_iter()
-        .filter(|p| {
-            p.strip_prefix(out_dir)
-                .is_ok_and(|rel| !rel.as_os_str().is_empty() && !path_covered(entry, rel))
+        .filter(|a| {
+            a.path.strip_prefix(out_dir).is_ok_and(|rel| {
+                !rel.as_os_str().is_empty()
+                    && !path_covered(entry, rel)
+                    && (empty || !a.link_search)
+            })
         })
+        .map(|a| a.path)
+        .collect()
+}
+
+/// Paths a restored entry advertises that should exist now but do not.
+/// Search dirs under `OUT_DIR` the entry never captured were absent when
+/// the script ran as well (`uncovered_refs` allowed them), so they are not
+/// expected back.
+fn missing_after_restore(entry: &Entry, stdout: &str, out_dir: &Path, base: &Path) -> Vec<PathBuf> {
+    advertised_paths(stdout, base)
+        .into_iter()
+        .filter(|a| {
+            let absent_at_store = a.link_search
+                && a.path
+                    .strip_prefix(out_dir)
+                    .is_ok_and(|rel| !rel.as_os_str().is_empty() && !path_covered(entry, rel));
+            !absent_at_store && std::fs::symlink_metadata(&a.path).is_err()
+        })
+        .map(|a| a.path)
         .collect()
 }
 
@@ -352,7 +488,7 @@ impl<'a> Run<'a> {
             placeholders: Some(&placeholders),
         };
 
-        let mut h = KeyHasher(blake3::Hasher::new());
+        let mut h = TracedHasher::default();
         h.field("version", KEY_VERSION);
         h.field("binary", binary_hash);
         h.field("rustc", &toolchain.version_verbose);
@@ -361,11 +497,13 @@ impl<'a> Run<'a> {
             "source",
             &contents.source_tree(&source_root, &source_kind).ok()?,
         );
-        h.field("cc", &cc_version(&env));
-        for tool in HOST_TOOLS {
-            h.field(&format!("tool:{tool}"), &tool_identity(tool, &env));
+        let (cc, tools) = host_tools_memoised(&env, &memo);
+        h.field("cc", &cc);
+        for (tool, id) in &tools {
+            h.field(&format!("tool:{tool}"), id);
         }
         let mut dep_dirs = Vec::new();
+        let mut dep_files = Vec::new();
         for (name, value) in &env {
             if !keep_env(name) {
                 continue;
@@ -378,6 +516,8 @@ impl<'a> Run<'a> {
                 let p = PathBuf::from(value);
                 if p.is_dir() && !dep_dirs.contains(&p) {
                     dep_dirs.push(p);
+                } else if p.is_file() && !dep_files.contains(&p) {
+                    dep_files.push(p);
                 }
             }
         }
@@ -388,35 +528,72 @@ impl<'a> Run<'a> {
                 &contents.dir(dir).ok()?,
             );
         }
-        let tier1 = h.finish();
-        store.append_usage(&Record::Target { profile_dir });
+        dep_files.sort();
+        for file in &dep_files {
+            h.field(
+                &format!("dep-file:{}", placeholders.encode(&file.to_string_lossy())),
+                &contents.file(file).ok()?,
+            );
+        }
+        let (tier1, tier1_fields) = h.finish();
+        let unit = key_inputs::unit_id(&[
+            "build-script-run",
+            &placeholders.encode(&out_dir.to_string_lossy()),
+        ]);
         Some(Run {
             real,
             env,
             manifest_dir,
+            source_root,
+            profile_dir,
             out_dir,
             store,
             placeholders,
             tier1,
+            tier1_fields,
+            unit,
             cow_mode: settings.cow_mode,
             min_free_disk_pct: settings.min_free_disk_pct,
         })
     }
 
     fn tier2(&self, inputs: &[String]) -> String {
-        let mut h = KeyHasher(blake3::Hasher::new());
-        h.field("version", KEY_VERSION);
-        h.field("tier1", &self.tier1);
+        self.tier2_inner(inputs, false).0
+    }
+
+    /// `tier2` plus its recorded fields (without the tier-1 key itself).
+    fn tier2_traced(&self, inputs: &[String]) -> (String, Vec<KeyField>) {
+        self.tier2_inner(inputs, true)
+    }
+
+    fn tier2_inner(&self, inputs: &[String], trace: bool) -> (String, Vec<KeyField>) {
+        let mut h = if trace {
+            TracedHasher::default()
+        } else {
+            TracedHasher::untraced()
+        };
+        h.hash_only("version", KEY_VERSION);
+        h.hash_only("tier1", &self.tier1);
         for input in inputs {
             if let Some(name) = input.strip_prefix("env:") {
                 let value = self.env.get(name).map(|v| self.placeholders.encode(v));
                 h.field(input, value.as_deref().unwrap_or("\0unset"));
             } else if let Some(path) = input.strip_prefix("file:") {
-                let path = self.manifest_dir.join(self.placeholders.decode(path));
-                let content = if path.is_dir() {
-                    hash_dir(&path, &[]).map(|x| x.to_hex().to_string())
+                // Skip paths inside `OUT_DIR` / profile dir (generated by the
+                // script itself; absent before restore) and paths inside the
+                // immutable registry/git `source_root` (already hashed in tier1).
+                if path.starts_with(PROFILE_TOKEN) {
+                    continue;
+                }
+                let decoded = self.placeholders.decode(path);
+                let full = self.manifest_dir.join(&decoded);
+                if full.starts_with(&self.profile_dir) || full.starts_with(&self.source_root) {
+                    continue;
+                }
+                let content = if full.is_dir() {
+                    hash_dir(&full, &[]).map(|x| x.to_hex().to_string())
                 } else {
-                    hash_file(&path).map(|x| x.to_hex().to_string())
+                    hash_file(&full).map(|x| x.to_hex().to_string())
                 };
                 h.field(input, content.as_deref().unwrap_or("\0missing"));
             }
@@ -428,6 +605,9 @@ impl<'a> Run<'a> {
         let Ok(_shared) = self.store.shared_lock() else {
             return exec_real(self.real, args);
         };
+        self.store.append_usage(&Record::Target {
+            profile_dir: self.profile_dir.clone(),
+        });
         // Only cargo knows whether two build-script runs share an OUT_DIR;
         // they usually cannot run concurrently. A launcher orphaned by a
         // killed cargo can outlive that guarantee, though, and its
@@ -442,15 +622,35 @@ impl<'a> Run<'a> {
         if let Some(code) = self.try_hit() {
             return code;
         }
-        let Ok(_key_lock) = self.store.key_lock(&self.tier1) else {
-            return exec_real(self.real, args);
+        let (_key_lock, waited_on_lock) = match self.store.try_key_lock(&self.tier1) {
+            Ok(Some(lock)) => (lock, false),
+            Ok(None) => match self.store.key_lock(&self.tier1) {
+                Ok(lock) => (lock, true),
+                Err(_) => return exec_real(self.real, args),
+            },
+            Err(_) => return exec_real(self.real, args),
         };
-        if let Some(code) = self.try_hit() {
+        if waited_on_lock && let Some(code) = self.try_hit() {
             return code;
         }
         if let Some(code) = self.try_peer() {
             return code;
         }
+        key_inputs::log_miss(
+            &self.store,
+            &self.unit,
+            self.env.get("CARGO_PKG_NAME").map_or("", String::as_str),
+            &self.tier1,
+            &self.tier1_fields,
+            || {
+                let inputs = self
+                    .store
+                    .read_manifest(&self.tier1)
+                    .map(|m| m.env_deps)
+                    .unwrap_or_default();
+                self.tier2_traced(&inputs).1
+            },
+        );
         self.run_and_store(args)
     }
 
@@ -469,8 +669,10 @@ impl<'a> Run<'a> {
     fn try_peer(&self) -> Option<i32> {
         let settings = Settings::load();
         let client = crate::remote::peer_client::PeerClient::new(&self.store, &settings)?;
-        client.fetch(&self.tier1, &|manifest| self.tier2(&manifest.env_deps))?;
-        self.try_hit()
+        match client.fetch(&self.tier1, &|manifest| self.tier2(&manifest.env_deps)) {
+            Ok(key) => key.and_then(|_| self.try_hit()),
+            Err(e) => Some(crate::remote::peer_client::fail_required(&e)),
+        }
     }
 
     fn try_hit(&self) -> Option<i32> {
@@ -495,10 +697,12 @@ impl<'a> Run<'a> {
             warn!(out_dir = %self.out_dir.display(), "build script restore failed, running it: {e:#}");
             return None;
         }
-        let missing: Vec<_> = paths_in_directives(&stdout, &self.placeholders.profile_dir())
-            .into_iter()
-            .filter(|p| std::fs::symlink_metadata(p).is_err())
-            .collect();
+        let missing = missing_after_restore(
+            &entry,
+            &stdout,
+            &self.out_dir,
+            &self.placeholders.profile_dir(),
+        );
         if !missing.is_empty() {
             warn!(
                 ?missing,
@@ -630,11 +834,24 @@ impl<'a> Run<'a> {
             // would replay those paths to a dir that lacks them.
             bail!("OUT_DIR misses advertised paths {uncovered:?}");
         }
-        let key = self.tier2(&inputs);
+        let (key, tier2_fields) = self.tier2_traced(&inputs);
         entry.key = key.clone();
-        self.store
-            .write_manifest(&self.tier1, &Manifest { env_deps: inputs })?;
         self.store.write_entry(&entry)?;
+        self.store
+            .write_manifest(&self.tier1, &Manifest::new(inputs))?;
+        key_inputs::write(
+            &self.store,
+            &KeyRecord {
+                version: key_inputs::RECORD_VERSION,
+                key: key.clone(),
+                tier1: self.tier1.clone(),
+                crate_name: entry.crate_name.clone(),
+                unit: self.unit.clone(),
+                created: entry.created,
+                tier1_fields: self.tier1_fields.clone(),
+                tier2_fields,
+            },
+        );
         self.store.append_usage(&Record::Miss {
             key: key.clone(),
             crate_name: entry.crate_name.clone(),
@@ -809,11 +1026,77 @@ mod tests {
                       cargo::metadata=inc=/t/elsewhere/out/x\n\
                       plain /t/debug/build/p-0123456789abcdef/out/skip\n";
         assert_eq!(
-            paths_in_directives(stdout, out_dir),
+            advertised_paths(stdout, out_dir),
             vec![
-                PathBuf::from("/t/debug/build/p-0123456789abcdef/out/gen.rs"),
-                PathBuf::from("/t/debug/build/p-0123456789abcdef/out/lib"),
+                AdvertisedPath {
+                    path: PathBuf::from("/t/debug/build/p-0123456789abcdef/out/gen.rs"),
+                    link_search: false,
+                },
+                AdvertisedPath {
+                    path: PathBuf::from("/t/debug/build/p-0123456789abcdef/out/lib"),
+                    link_search: true,
+                },
             ]
+        );
+    }
+
+    /// boring-sys2 on macOS/Linux: CMake leaves `libcrypto.a`/`libssl.a` in
+    /// `out/build/`, but the script also advertises `out/build/crypto/` and
+    /// `out/build/ssl/` (trailing slash, never created). Those search dirs
+    /// were absent when the script ran, so an entry without them restores
+    /// the run exactly and must be stored and served.
+    #[test]
+    fn missing_link_search_dirs_do_not_block_a_real_capture() {
+        let out_dir = Path::new("/t/debug/build/boring-sys2-0123456789abcdef/out");
+        let stdout = "cargo:rustc-link-search=native=/t/debug/build/boring-sys2-0123456789abcdef/out/build/crypto/\n\
+                      cargo:rustc-link-search=native=/t/debug/build/boring-sys2-0123456789abcdef/out/build/ssl/\n\
+                      cargo:rustc-link-search=native=/t/debug/build/boring-sys2-0123456789abcdef/out/build/\n\
+                      cargo:rustc-link-search=native=/t/debug/build/boring-sys2-0123456789abcdef/out/build\n\
+                      cargo:rustc-link-lib=static=crypto\n";
+        let entry = entry_with(&["build/libcrypto.a", "build/libssl.a"], &["build"], stdout);
+        assert!(uncovered_refs(&entry, stdout, out_dir).is_empty());
+        // Nothing to expect back for the dirs that never existed.
+        assert!(
+            missing_after_restore(&entry, stdout, out_dir, out_dir)
+                .iter()
+                .all(|p| !p.ends_with("crypto") && !p.ends_with("ssl"))
+        );
+
+        // An empty capture still proves nothing: refused (`build/` and
+        // `build` are one path).
+        let empty = entry_with(&[], &[], stdout);
+        assert_eq!(uncovered_refs(&empty, stdout, out_dir).len(), 3);
+
+        // A missing path something else reads (here `rustc-env`) stays
+        // fatal even when the same path is also a search dir.
+        let env_stdout = format!(
+            "{stdout}cargo:rustc-env=CRYPTO_DIR=/t/debug/build/boring-sys2-0123456789abcdef/out/build/crypto\n"
+        );
+        assert_eq!(
+            uncovered_refs(&entry, &env_stdout, out_dir),
+            vec![PathBuf::from(
+                "/t/debug/build/boring-sys2-0123456789abcdef/out/build/crypto/"
+            )]
+        );
+    }
+
+    /// After a restore, a captured search dir that did not come back is
+    /// still reported; only never-captured ones are exempt.
+    #[test]
+    fn restored_search_dirs_that_were_captured_must_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = dir.path().join("out");
+        std::fs::create_dir_all(out_dir.join("build")).unwrap();
+        let stdout = format!(
+            "cargo:rustc-link-search=native={o}/build\ncargo:rustc-link-search=native={o}/build/crypto/\n",
+            o = out_dir.display()
+        );
+        let entry = entry_with(&["build/libcrypto.a"], &["build"], &stdout);
+        assert!(missing_after_restore(&entry, &stdout, &out_dir, dir.path()).is_empty());
+        std::fs::remove_dir_all(out_dir.join("build")).unwrap();
+        assert_eq!(
+            missing_after_restore(&entry, &stdout, &out_dir, dir.path()),
+            vec![out_dir.join("build")]
         );
     }
 

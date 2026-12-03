@@ -30,7 +30,8 @@ pub fn lock_profile_dir(profile_dir: &Path) -> Option<Vec<FileLock>> {
             match try_lock_existing(&path) {
                 Ok(Some(lock)) => held.push(lock),
                 Ok(None) => return None,
-                Err(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
             }
         }
     }

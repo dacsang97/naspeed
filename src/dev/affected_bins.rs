@@ -151,6 +151,7 @@ mod tests {
             },
             env_file: Some(settings.root.join("runner.env")),
             ports: Vec::new(),
+            live: None,
         });
 
         assert_eq!(

@@ -289,3 +289,68 @@ fn concurrent_launchers_on_one_out_dir_do_not_corrupt_the_capture() {
         "A was snapshotted after B emptied OUT_DIR: its entry holds {names:?}"
     );
 }
+
+/// A CMake-style script (boring-sys2): its archives land in `out/build/`,
+/// yet it also advertises `out/build/crypto/` and `out/build/ssl/` as
+/// search dirs that are never created. The run must be stored and a fresh
+/// `OUT_DIR` must get the archives back from the store without rerunning
+/// the script, and without inventing the missing dirs.
+#[test]
+fn absent_link_search_dirs_are_stored_and_restored() {
+    let sb = Sandbox::new("bs-link-search");
+    fake_package(&sb);
+    let runs = sb.root.join("runs");
+    let real = sb.root.join("real");
+    write(
+        &real,
+        &format!(
+            "#!/bin/sh\n\
+             echo run >> \"{}\"\n\
+             mkdir -p \"$OUT_DIR/build\"\n\
+             echo archive > \"$OUT_DIR/build/libcrypto.a\"\n\
+             echo \"cargo:rustc-link-search=native=$OUT_DIR/build/crypto/\"\n\
+             echo \"cargo:rustc-link-search=native=$OUT_DIR/build/ssl/\"\n\
+             echo \"cargo:rustc-link-search=native=$OUT_DIR/build/\"\n\
+             echo \"cargo:rustc-link-search=native=$OUT_DIR/build\"\n\
+             echo \"cargo:rustc-link-lib=static=crypto\"\n",
+            runs.display()
+        ),
+        0o755,
+    );
+    assert_eq!(run_once(&sb, &real, &[]), 0);
+    assert_eq!(entry_files(&sb).len(), 1, "the run must be stored");
+
+    std::fs::remove_dir_all(out_dir(&sb)).unwrap();
+    let out = command(&sb, &real, &[]).output().unwrap();
+    assert!(out.status.success());
+    let runs = std::fs::read_to_string(&runs).unwrap();
+    assert_eq!(runs.lines().count(), 1, "the second run must be a hit");
+    assert_eq!(
+        std::fs::read_to_string(out_dir(&sb).join("build/libcrypto.a")).unwrap(),
+        "archive\n"
+    );
+    assert!(!out_dir(&sb).join("build/crypto").exists());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("build/crypto/"),
+        "replayed output: {stdout}"
+    );
+}
+
+/// The exception needs a real capture: a script that leaves nothing behind
+/// but a missing search dir is still not cached.
+#[test]
+fn only_absent_link_search_dirs_and_no_capture_is_not_stored() {
+    let sb = Sandbox::new("bs-link-search-empty");
+    fake_package(&sb);
+    let real = sb.root.join("real");
+    write(
+        &real,
+        "#!/bin/sh\n\
+         mkdir -p \"$OUT_DIR\"\n\
+         echo \"cargo:rustc-link-search=native=$OUT_DIR/lib\"\n",
+        0o755,
+    );
+    assert_eq!(run_once(&sb, &real, &[]), 0);
+    assert!(entry_files(&sb).is_empty());
+}

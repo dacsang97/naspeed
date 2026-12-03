@@ -4,7 +4,9 @@
 //! The directory uses the store's own layout:
 //!
 //! ```text
-//! <dir>/objects/<2>/<blake3>        referenced by the exported entries only
+//! <dir>/objects/<2>/<blake3>.zst    zstd frame of an object (when that pays)
+//! <dir>/objects/<2>/<blake3>        an object as it is (small or incompressible;
+//!                                   every object in exports before zstd)
 //! <dir>/entries/<2>/<key>.json
 //! <dir>/manifests/<2>/<tier1>.json  for the exported entries' tier-1 keys
 //! <dir>/memo/                       source-tree / toolchain memo (small)
@@ -13,10 +15,14 @@
 //!                                     walker or prune touches `.naspeed/`
 //! ```
 //!
+//! Objects are referenced by the exported entries only. The size cap counts
+//! bytes as stored in `<dir>`, compressed objects at their compressed size,
+//! so it bounds what the CI cache uploads.
+//!
 //! Everything read from `<dir>` is untrusted input (a restored cache archive):
-//! names must be lowercase hex before they become paths, entries must parse
-//! and match their file name, and objects are content-hashed before they
-//! enter the store.
+//! names must be lowercase hex before they become paths, entries and
+//! manifests must pass the same checks as a peer's, and objects are
+//! decompressed and content-hashed before they enter the store.
 
 mod export;
 mod import;
@@ -27,7 +33,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 
-use crate::config::Settings;
+use crate::config::{ExportExecutables, Settings};
 use crate::store::physical_usage::human;
 use crate::store::volume_root;
 
@@ -53,6 +59,11 @@ pub struct CacheExportArgs {
     /// Store to read; default: the configured store on the same volume as `<dir>`.
     #[arg(long)]
     pub store: Option<PathBuf>,
+    /// Executable entries (binaries, test harnesses): `fill` takes them after
+    /// every other entry with the room left; default: `export_executables`
+    /// in the config, else `fill`.
+    #[arg(long, value_enum)]
+    pub executables: Option<ExportExecutables>,
 }
 
 #[derive(Debug, Args)]
@@ -77,7 +88,8 @@ pub fn run(cmd: CacheCommand) -> Result<u8> {
             let start = std::time::Instant::now();
             crate::ui_info!("exporting store"; store = root.display(), dir = args.dir.display());
             let _export = crate::ui::indent();
-            let native = export::run(&root, &args.dir, cap, settings.cow_mode)?;
+            let executables = args.executables.unwrap_or(settings.export_executables);
+            let native = export::run(&root, &args.dir, cap, settings.cow_mode, executables)?;
             let aux =
                 export_aux_caches(&root, &args.dir, cap.saturating_sub(native.selected_bytes))?;
             for (family, report) in &aux {
@@ -187,7 +199,7 @@ fn export_aux_caches(
     transfer: &Path,
     cap: u64,
 ) -> Result<BTreeMap<&'static str, AuxReport>> {
-    let mut files: Vec<(&'static str, PathBuf, PathBuf)> = Vec::new();
+    let mut files: Vec<(&'static str, PathBuf, PathBuf, std::time::SystemTime, u64)> = Vec::new();
     for rel in AUX_CACHE_DIRS {
         let source = store.join(rel);
         let mut found = Vec::new();
@@ -197,32 +209,34 @@ fn export_aux_caches(
                 .strip_prefix(&source)
                 .context("relative auxiliary cache path")?
                 .to_path_buf();
-            files.push((rel, src, PathBuf::from(rel).join(suffix)));
+            let meta = std::fs::metadata(&src).ok();
+            let mtime = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            let size = meta.map_or(u64::MAX, |m| m.len());
+            files.push((rel, src, PathBuf::from(rel).join(suffix), mtime, size));
         }
     }
-    files.sort_by(|(_, a, ar), (_, b, br)| {
-        let modified = |p: &Path| {
-            std::fs::metadata(p)
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::UNIX_EPOCH)
-        };
-        modified(b).cmp(&modified(a)).then_with(|| ar.cmp(br))
-    });
+    files.sort_by(|(_, _, ar, am, _), (_, _, br, bm, _)| bm.cmp(am).then_with(|| ar.cmp(br)));
     let mut used = 0u64;
     let mut keep = std::collections::BTreeSet::new();
     let mut reports: BTreeMap<&'static str, AuxReport> = BTreeMap::new();
-    for (family, src, rel) in files {
-        let size = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(u64::MAX);
+    for (family, src, rel, mtime, size) in files {
         if cap == 0 || size > cap.saturating_sub(used) {
             continue;
         }
         let dst = transfer.join(&rel);
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let report = reports.entry(family).or_default();
-        if !std::fs::metadata(&dst).is_ok_and(|m| m.len() == size) {
-            std::fs::copy(&src, &dst)
+        let same = std::fs::metadata(&dst)
+            .is_ok_and(|m| m.len() == size && m.modified().ok().is_some_and(|dm| dm >= mtime));
+        if !same {
+            let tmp = temp_sibling(&dst)?;
+            crate::store::cow_copy::clone_or_copy(&src, &tmp, crate::config::CowMode::Auto)
+                .and_then(|_| std::fs::rename(&tmp, &dst))
+                .inspect_err(|_| {
+                    let _ = std::fs::remove_file(&tmp);
+                })
                 .with_context(|| format!("copy auxiliary cache {}", src.display()))?;
             report.bytes_new += size;
         }
@@ -263,10 +277,14 @@ fn import_aux_caches(transfer: &Path, store: &Path) -> Result<BTreeMap<&'static 
             if dst.exists() {
                 continue;
             }
-            if let Some(parent) = dst.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::copy(&src, &dst)
+            // Through a temp file: an interrupted import never leaves a
+            // truncated file under a name the Go cache would trust.
+            let tmp = temp_sibling(&dst)?;
+            crate::store::cow_copy::clone_or_copy(&src, &tmp, crate::config::CowMode::Auto)
+                .and_then(|_| std::fs::rename(&tmp, &dst))
+                .inspect_err(|_| {
+                    let _ = std::fs::remove_file(&tmp);
+                })
                 .with_context(|| format!("import auxiliary cache {}", src.display()))?;
             report.bytes_new += size;
         }
@@ -286,8 +304,15 @@ struct ExportSummary<'a> {
     version: u32,
     entries: usize,
     entries_skipped: usize,
-    /// Selected native bytes (entries, objects, memo, cached tests).
+    /// Selected native bytes as stored in the dir (entries, objects, memo,
+    /// cached tests; compressed objects at their compressed size).
     native_bytes: u64,
+    /// The selected objects decompressed, and as stored in the dir.
+    objects_raw_bytes: u64,
+    objects_bytes: u64,
+    /// Executable entries exported, and left out (by the setting or the cap).
+    executables: usize,
+    executables_skipped: usize,
     /// Bytes actually copied this export (native + aux): zero when an
     /// unchanged store is re-exported into the same dir.
     bytes_new: u64,
@@ -308,6 +333,10 @@ fn write_export_summary(
         entries: outcome.entries,
         entries_skipped: outcome.entries_skipped,
         native_bytes: outcome.selected_bytes,
+        objects_raw_bytes: outcome.object_raw_bytes,
+        objects_bytes: outcome.object_bytes,
+        executables: outcome.executables,
+        executables_skipped: outcome.executables_skipped,
         bytes_new,
         total_bytes,
         aux: aux.clone(),
@@ -326,7 +355,10 @@ fn hex_stem(path: &Path) -> Option<String> {
 /// Write `bytes` to `dst` through a temp file in `dst`'s dir, then rename.
 fn write_atomic(dst: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = temp_sibling(dst)?;
-    std::fs::write(&tmp, bytes).with_context(|| format!("write {}", tmp.display()))?;
+    if let Err(e) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("write {}", tmp.display()));
+    }
     std::fs::rename(&tmp, dst)
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp);
@@ -338,6 +370,7 @@ fn write_atomic(dst: &Path, bytes: &[u8]) -> Result<()> {
 /// atomic), creating the parent dir. Starts with `.` and ends in `.tmp` so
 /// the walkers never mistake it for a store file.
 fn temp_sibling(dst: &Path) -> Result<PathBuf> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let parent = dst
         .parent()
         .with_context(|| format!("{} has no parent", dst.display()))?;
@@ -350,7 +383,8 @@ fn temp_sibling(dst: &Path) -> Result<PathBuf> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    Ok(parent.join(format!(".{name}.{}.{nanos}.tmp", std::process::id())))
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(parent.join(format!(".{name}.{}.{nanos}.{seq}.tmp", std::process::id())))
 }
 
 /// `last_used.tsv` inside an export dir.
@@ -476,7 +510,14 @@ mod tests {
         std::fs::write(root.path().join("go/build/a"), b"12345").unwrap();
 
         let export_once = || {
-            let native = export::run(root.path(), transfer.path(), 1 << 20, CowMode::Auto).unwrap();
+            let native = export::run(
+                root.path(),
+                transfer.path(),
+                1 << 20,
+                CowMode::Auto,
+                ExportExecutables::Fill,
+            )
+            .unwrap();
             let aux = export_aux_caches(
                 root.path(),
                 transfer.path(),
@@ -520,7 +561,14 @@ mod tests {
         std::fs::write(root.path().join("oci/buildkit/image"), b"abcd").unwrap();
 
         let cap = 8;
-        let native = export::run(root.path(), transfer.path(), cap, CowMode::Auto).unwrap();
+        let native = export::run(
+            root.path(),
+            transfer.path(),
+            cap,
+            CowMode::Auto,
+            ExportExecutables::Fill,
+        )
+        .unwrap();
         export_aux_caches(root.path(), transfer.path(), cap - native.selected_bytes).unwrap();
         let mut files = Vec::new();
         walk_files(transfer.path(), &mut files);

@@ -1,7 +1,7 @@
 //! Peer cache end to end: one store served over HTTP (as on a tailnet)
 //! fills an empty store on a fresh checkout without compiling, an
-//! unreachable peer only costs a skipped lookup, and `cache push` uploads to
-//! a token-protected peer.
+//! unreachable peer only costs a skipped lookup (or fails the build when the
+//! remote is required), and `cache push` uploads to a token-protected peer.
 
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -167,6 +167,21 @@ fn unreachable_peer_is_skipped() {
         .any(|e| e.file_name().to_string_lossy().starts_with("peer-down."));
     assert!(marker, "a refused connection marks the peer down");
     eprintln!("build with dead peer took {:?}", started.elapsed());
+}
+
+#[test]
+fn required_remote_fails_the_build_instead_of_compiling() {
+    let sb = Sandbox::new("peerreq");
+    let out = sb
+        .cargo("t1", &["build"])
+        .env("NASPEED_REMOTES", "http://127.0.0.1:9")
+        .env("NASPEED_REMOTE_REQUIRED", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("remote cache required"), "{stderr}");
+    assert_eq!(count(&sb.store, "RH\t"), 0);
 }
 
 #[test]

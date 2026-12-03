@@ -37,11 +37,26 @@ pub fn clone_or_copy(src: &Path, dst: &Path, mode: CowMode) -> io::Result<Method
     }
 }
 
+/// Clone `src` to `dst` (which must not exist) without ever falling back to
+/// a full byte copy. Returns `Ok(true)` on clone, `Ok(false)` when cloning
+/// is unsupported on this volume/pair.
+pub fn try_clone_only(src: &Path, dst: &Path) -> io::Result<bool> {
+    match try_clone(src, dst) {
+        Ok(()) => Ok(true),
+        Err(e) if clone_unsupported(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(unix)]
 fn clone_unsupported(e: &io::Error) -> bool {
     matches!(
         e.raw_os_error(),
-        Some(libc::ENOTSUP) | Some(libc::EXDEV) | Some(libc::EINVAL) | Some(libc::ENOSYS)
+        Some(libc::ENOTSUP)
+            | Some(libc::EXDEV)
+            | Some(libc::EINVAL)
+            | Some(libc::ENOSYS)
+            | Some(libc::ENOTTY)
     ) || e.raw_os_error() == Some(libc::EOPNOTSUPP)
         || e.kind() == io::ErrorKind::Unsupported
 }
@@ -118,8 +133,12 @@ fn plain_copy(src: &Path, dst: &Path) -> io::Result<()> {
 
 /// Probe whether `dir` supports clones by cloning a scratch file.
 pub fn supports_clone(dir: &Path) -> bool {
-    let src = dir.join(format!(".naspeed-probe-src-{}", std::process::id()));
-    let dst = dir.join(format!(".naspeed-probe-dst-{}", std::process::id()));
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let src = dir.join(format!(".naspeed-probe-src-{pid}-{seq}"));
+    let dst = dir.join(format!(".naspeed-probe-dst-{pid}-{seq}"));
+    let _ = std::fs::remove_file(&dst);
     let ok = std::fs::write(&src, b"naspeed clone probe").is_ok() && try_clone(&src, &dst).is_ok();
     let _ = std::fs::remove_file(&src);
     let _ = std::fs::remove_file(&dst);

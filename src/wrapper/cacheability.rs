@@ -28,6 +28,19 @@ pub enum UnitKind {
     /// `<profile>/build/<pkg>-<hash>/build_script_build-<hash>`, or
     /// `<profile>/build/<pkg>/<hash>/out/build_script_build`.
     BuildScript,
+    /// A linked binary (`--crate-type bin`) or test harness (`--test`)
+    /// into `<profile>/deps`, `<profile>/examples` or a per-unit `out` dir.
+    /// Its key also covers what the link reads (see `link_inputs`).
+    Executable,
+}
+
+/// Which kinds of invocation the settings let through the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Allow {
+    /// Workspace members and path dependencies (`workspace_cache`).
+    pub local: bool,
+    /// Binaries and test harnesses that link (`executable_cache`).
+    pub executables: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +68,9 @@ const BENIGN_RUSTC_ENV: &[&str] = &[
 ];
 
 const ALLOWED_CRATE_TYPES: &[&str] = &["lib", "rlib", "proc-macro"];
+/// Outputs of a `bin` or `--test` compile that only type-checks
+/// (`cargo check`): one `.rmeta`, keyed like a library.
+const METADATA_ONLY_EMIT: &[&str] = &["metadata", "dep-info"];
 const ALLOWED_EMIT: &[&str] = &["link", "metadata", "dep-info"];
 
 pub fn is_rustc_program(program: &Path) -> bool {
@@ -70,7 +86,7 @@ pub fn check(
     cwd: &Path,
     env: &Env,
     cargo_home: &Path,
-    allow_local: bool,
+    allow: Allow,
 ) -> Result<Cacheable, String> {
     // With RUSTC_WORKSPACE_WRAPPER (clippy-driver, …) argv[1] is that tool.
     if !is_rustc_program(program) {
@@ -79,8 +95,22 @@ pub fn check(
     if let Some(flag) = inv.unknown_flags.first() {
         return Err(format!("unknown flag {flag}"));
     }
-    if inv.print || inv.output_file || inv.test || inv.unstable {
-        return Err("print/-o/--test/-Z".into());
+    if inv.print || inv.output_file || inv.unstable {
+        return Err("print/-o/-Z".into());
+    }
+    if inv.tokens.iter().any(|t| {
+        t.flag == "--sysroot"
+            || (t.flag == "-C"
+                && t.value
+                    .as_deref()
+                    .and_then(|v| v.to_str())
+                    .is_some_and(|v| {
+                        v.starts_with("profile-use=")
+                            || v == "save-temps"
+                            || v.starts_with("save-temps=")
+                    }))
+    }) {
+        return Err("unkeyed sysroot/profile-use/save-temps".into());
     }
     let [input] = inv.inputs.as_slice() else {
         return Err(format!("{} inputs", inv.inputs.len()));
@@ -91,7 +121,7 @@ pub fn check(
     let input = cwd.join(input);
     let (source_kind, source_root) = match source_root(&input, cargo_home) {
         Some(found) => found,
-        None if allow_local => (SourceKind::Local, cwd.to_path_buf()),
+        None if allow.local => (SourceKind::Local, cwd.to_path_buf()),
         None => return Err("input outside registry/git checkouts".into()),
     };
     // Cargo only asks for incremental on local crates; outputs are the
@@ -111,26 +141,54 @@ pub fn check(
     // `build_script_build`, or `build_script_<stem>` for `build = "x/main.rs"`.
     // Local build scripts are not cached: their run would need the whole
     // (mutable) package hashed.
-    let build_script = inv
+    let named_build_script = inv
         .crate_name
         .as_deref()
         .is_some_and(|n| n.starts_with("build_script_"))
         && inv.crate_types == ["bin"]
-        && source_kind != SourceKind::Local;
-    if !build_script
-        && (inv.crate_types.is_empty()
-            || inv
-                .crate_types
-                .iter()
-                .any(|t| !ALLOWED_CRATE_TYPES.contains(&t.as_str())))
-    {
-        return Err(format!("crate types {:?}", inv.crate_types));
-    }
+        && !inv.test;
+    let build_script = named_build_script && source_kind != SourceKind::Local;
     if inv.emit.len() != 1 || inv.emit_kinds().any(|k| !ALLOWED_EMIT.contains(&k)) {
         return Err(format!("emit {:?}", inv.emit));
     }
     if !inv.emit_kinds().any(|k| k == "link" || k == "metadata") {
         return Err("no link/metadata output".into());
+    }
+    // A binary or a test harness: `--crate-type bin`, or `--test` (cargo
+    // passes no crate type with it).
+    let program_crate = !named_build_script
+        && if inv.test {
+            inv.crate_types.is_empty() || inv.crate_types == ["bin"]
+        } else {
+            inv.crate_types == ["bin"]
+        };
+    let links = program_crate && inv.emit_kinds().any(|k| k == "link");
+    if program_crate && !links && inv.emit_kinds().any(|k| !METADATA_ONLY_EMIT.contains(&k)) {
+        return Err(format!("emit {:?}", inv.emit));
+    }
+    if !build_script
+        && !program_crate
+        && (inv.test
+            || inv.crate_types.is_empty()
+            || inv
+                .crate_types
+                .iter()
+                .any(|t| !ALLOWED_CRATE_TYPES.contains(&t.as_str())))
+    {
+        return Err(format!(
+            "crate types {:?} (test: {})",
+            inv.crate_types, inv.test
+        ));
+    }
+    if links {
+        if !allow.executables {
+            return Err("executable_cache is off".into());
+        }
+        // Windows links through link.exe / lld-link and writes `.pdb` files
+        // naming the out dir; neither is keyed here.
+        if cfg!(windows) || inv.target.as_deref().is_some_and(|t| t.contains("windows")) {
+            return Err("executables are not cached for Windows".into());
+        }
     }
     let Some(output_stem) = inv.output_stem() else {
         return Err("no crate name".into());
@@ -143,8 +201,18 @@ pub fn check(
             return Err("build script --out-dir is not a unit dir under <profile>/build".into());
         };
         (UnitKind::BuildScript, profile)
+    } else if links {
+        let Some(profile) = executable_profile(&out_dir) else {
+            return Err(
+                "--out-dir is not <profile>/deps, <profile>/examples or a unit's out dir".into(),
+            );
+        };
+        (UnitKind::Executable, profile)
     } else {
-        let Some(profile) = target_layout::library_profile(&out_dir) else {
+        let Some(profile) = executable_profile(&out_dir)
+            .filter(|_| program_crate)
+            .or_else(|| target_layout::library_profile(&out_dir))
+        else {
             return Err("--out-dir is not <profile>/deps or a unit's out dir".into());
         };
         (UnitKind::Library, profile)
@@ -160,6 +228,15 @@ pub fn check(
         profile_dir,
         output_stem,
     })
+}
+
+/// `<profile>` of a binary's or test's `--out-dir`: like a library's, plus
+/// `<profile>/examples` (examples, flat layout).
+fn executable_profile(out_dir: &Path) -> Option<&Path> {
+    if out_dir.file_name().is_some_and(|n| n == "examples") {
+        return out_dir.parent();
+    }
+    target_layout::library_profile(out_dir)
 }
 
 /// Package dir for registry sources, checkout dir for git sources.
@@ -195,6 +272,17 @@ pub(crate) mod tests {
     use super::*;
     use std::ffi::OsString;
 
+    /// Registry and git crates only (`workspace_cache = false`).
+    pub(crate) const REGISTRY: Allow = Allow {
+        local: false,
+        executables: true,
+    };
+    /// Everything the default settings cache.
+    pub(crate) const ALL: Allow = Allow {
+        local: true,
+        executables: true,
+    };
+
     pub(crate) fn fixture(name: &str) -> (Vec<OsString>, Env, PathBuf) {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rustc_args");
         let args = std::fs::read_to_string(dir.join(format!("{name}.args"))).unwrap();
@@ -218,7 +306,7 @@ pub(crate) mod tests {
             &cwd,
             &env,
             Path::new("/home/dev/.cargo"),
-            false,
+            REGISTRY,
         )
     }
 
@@ -248,7 +336,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn workspace_lib_is_local_when_allowed_but_bins_never() {
+    fn workspace_lib_is_local_when_allowed() {
         let (args, env, cwd) = fixture("probe2_ta");
         let mut lib_args = args.clone();
         for a in lib_args.iter_mut() {
@@ -259,19 +347,170 @@ pub(crate) mod tests {
         lib_args.push("-C".into());
         lib_args.push("incremental=/work/scratch/ta/debug/incremental".into());
         let home = Path::new("/home/dev/.cargo");
-        let c = check(
-            Path::new("rustc"),
-            &parse(&lib_args),
-            &cwd,
-            &env,
-            home,
-            true,
-        )
-        .unwrap();
+        let c = check(Path::new("rustc"), &parse(&lib_args), &cwd, &env, home, ALL).unwrap();
         assert_eq!(c.source_kind, SourceKind::Local);
         assert_eq!(c.source_root, cwd);
-        // The fixture's own crate type is bin: never cached.
-        assert!(check(Path::new("rustc"), &parse(&args), &cwd, &env, home, true).is_err());
+        assert_eq!(c.kind, UnitKind::Library);
+        // Without workspace caching nothing local goes through the store.
+        assert!(
+            check(
+                Path::new("rustc"),
+                &parse(&args),
+                &cwd,
+                &env,
+                home,
+                REGISTRY
+            )
+            .is_err()
+        );
+    }
+
+    fn with_args(name: &str, edit: impl FnOnce(&mut Vec<OsString>)) -> Result<Cacheable, String> {
+        with_args_allowed(name, ALL, edit)
+    }
+
+    fn with_args_allowed(
+        name: &str,
+        allow: Allow,
+        edit: impl FnOnce(&mut Vec<OsString>),
+    ) -> Result<Cacheable, String> {
+        let (mut args, env, cwd) = fixture(name);
+        edit(&mut args);
+        check(
+            Path::new("rustc"),
+            &parse(&args),
+            &cwd,
+            &env,
+            Path::new("/home/dev/.cargo"),
+            allow,
+        )
+    }
+
+    fn replace(args: &mut [OsString], from: &str, to: &str) {
+        let a = args
+            .iter_mut()
+            .find(|a| *a == from)
+            .expect("fixture argument");
+        *a = to.into();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn workspace_binaries_and_test_harnesses_are_executables() {
+        // `--crate-type bin --emit=dep-info,link` into <profile>/deps.
+        let bin = with_args("probe2_ta", |_| {}).unwrap();
+        assert_eq!(bin.kind, UnitKind::Executable);
+        assert_eq!(bin.source_kind, SourceKind::Local);
+        assert!(bin.profile_dir.ends_with("ta/debug"));
+        // Cargo builds a test harness with `--test` and no crate type.
+        let test = with_args("probe2_ta", |a| {
+            let i = a.iter().position(|a| a == "--crate-type").unwrap();
+            a.drain(i..i + 2);
+            a.push("--test".into());
+        })
+        .unwrap();
+        assert_eq!(test.kind, UnitKind::Executable);
+        // Examples land in <profile>/examples (flat layout).
+        let example = with_args("probe2_ta", |a| {
+            replace(
+                a,
+                "/work/scratch/ta/debug/deps",
+                "/work/scratch/ta/debug/examples",
+            );
+        })
+        .unwrap();
+        assert_eq!(example.kind, UnitKind::Executable);
+        assert!(example.profile_dir.ends_with("ta/debug"));
+        // Cargo 1.100's per-unit layout.
+        let unit = with_args("probe2_ta", |a| {
+            replace(
+                a,
+                "/work/scratch/ta/debug/deps",
+                "/work/scratch/ta/debug/build/probe2/0123456789abcdef/out",
+            );
+        })
+        .unwrap();
+        assert_eq!(unit.kind, UnitKind::Executable);
+        assert!(unit.profile_dir.ends_with("ta/debug"));
+    }
+
+    #[test]
+    fn executables_follow_the_setting_and_check_builds_stay_libraries() {
+        let off = Allow {
+            local: true,
+            executables: false,
+        };
+        assert!(with_args_allowed("probe2_ta", off, |_| {}).is_err());
+        // `cargo check` of a binary or test only writes an rmeta: keyed like
+        // a library, whatever `executable_cache` says.
+        for test in [false, true] {
+            let c = with_args_allowed("probe2_ta", off, |a| {
+                replace(a, "--emit=dep-info,link", "--emit=dep-info,metadata");
+                if test {
+                    a.push("--test".into());
+                }
+            })
+            .unwrap();
+            assert_eq!(c.kind, UnitKind::Library);
+        }
+    }
+
+    #[test]
+    fn unsupported_programs_pass_through() {
+        // A binary that also emits object files, or with another crate type.
+        assert!(
+            with_args("probe2_ta", |a| replace(
+                a,
+                "--emit=dep-info,link",
+                "--emit=link,obj"
+            ))
+            .is_err()
+        );
+        assert!(with_args("probe2_ta", |a| replace(a, "bin", "bin,lib")).is_err());
+        assert!(with_args("probe2_ta", |a| replace(a, "bin", "cdylib")).is_err());
+        // `--test` on a library crate type is not what cargo runs.
+        assert!(
+            with_args("probe2_ta", |a| {
+                replace(a, "bin", "lib");
+                a.push("--test".into());
+            })
+            .is_err()
+        );
+        // Local build scripts stay uncached (their run would need the whole
+        // package hashed); registry ones are `BuildScript`, never executables.
+        assert!(with_args("probe2_ta", |a| replace(a, "probe2", "build_script_build")).is_err());
+        // Windows targets are not cached.
+        assert!(
+            with_args("probe2_ta", |a| {
+                a.push("--target".into());
+                a.push("x86_64-pc-windows-gnu".into());
+            })
+            .is_err()
+        );
+        // An out dir that is not a cargo unit dir.
+        assert!(
+            with_args("probe2_ta", |a| replace(
+                a,
+                "/work/scratch/ta/debug/deps",
+                "/work/out"
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn workspace_wrapper_drivers_pass_executables_through() {
+        // `ns run --lazy` / `--split-link` and clippy run a workspace driver
+        // in rustc's place: argv[1] is not rustc, so the wrapper stays out.
+        let (args, env, cwd) = fixture("probe2_ta");
+        let home = Path::new("/home/dev/.cargo");
+        for driver in [
+            "/x/naspeed-rustc-split",
+            "/x/naspeed-rustc-lazy",
+            "/x/clippy-driver",
+        ] {
+            assert!(check(Path::new(driver), &parse(&args), &cwd, &env, home, ALL).is_err());
+        }
     }
 
     #[test]
@@ -289,19 +528,29 @@ pub(crate) mod tests {
             ]
             .map(OsString::from),
         );
-        assert!(check(Path::new("rustc"), &stdin, &cwd, &env, home, false).is_err());
+        assert!(check(Path::new("rustc"), &stdin, &cwd, &env, home, REGISTRY).is_err());
 
         let (args, _, _) = fixture("itoa_ta");
         let inv = parse(&args);
-        assert!(check(Path::new("/x/clippy-driver"), &inv, &cwd, &env, home, false).is_err());
+        assert!(
+            check(
+                Path::new("/x/clippy-driver"),
+                &inv,
+                &cwd,
+                &env,
+                home,
+                REGISTRY
+            )
+            .is_err()
+        );
 
         let mut env2 = env.clone();
         env2.insert("RUSTC_BOOTSTRAP".into(), "1".into());
-        assert!(check(Path::new("rustc"), &inv, &cwd, &env2, home, false).is_err());
+        assert!(check(Path::new("rustc"), &inv, &cwd, &env2, home, REGISTRY).is_err());
 
         let mut env3 = env.clone();
         env3.insert("RUSTC_WORKSPACE_WRAPPER".into(), "/x/clippy-driver".into());
-        assert!(check(Path::new("rustc"), &inv, &cwd, &env3, home, false).is_ok());
+        assert!(check(Path::new("rustc"), &inv, &cwd, &env3, home, REGISTRY).is_ok());
     }
 
     #[test]

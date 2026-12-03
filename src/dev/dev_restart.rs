@@ -20,7 +20,7 @@ impl DevLoop {
             let Some(slot) = self.apps.get_mut(bin) else {
                 continue;
             };
-            let env = match &slot.settings.env_file {
+            let mut env = match &slot.settings.env_file {
                 Some(path) => match env_file::load(path) {
                     Ok(vars) => vars,
                     Err(err) => {
@@ -70,6 +70,11 @@ impl DevLoop {
                 }
                 continue;
             }
+            if slot.settings.live.is_some() {
+                // The launcher watches the generation's live feed and
+                // applies each published patch in the running process.
+                env.push(("NASPEED_LAZY_APP_LIVE".into(), "1".into()));
+            }
             let Some(binary) = slot.binary.clone() else {
                 status_line::warn(
                     &self.bus,
@@ -82,7 +87,29 @@ impl DevLoop {
                 continue;
             }
             let previous_binary = self.toolchain.final_binary_path(bin, &binary);
-            let was_running = slot.pid().is_some();
+            let running_pid = slot.pid();
+            let was_running = running_pid.is_some();
+            if slot.settings.live.is_some()
+                && let Some(pid) = running_pid
+                && !slot
+                    .live_rejected
+                    .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                // The demand build already published this generation's patch
+                // plan through the launcher's live feed; the process applies
+                // it in place when the base and slot layout still match. A
+                // previously rejected patch means stale code is serving, so
+                // that build restarts instead.
+                self.bus.status(bin.clone(), AppState::Running { pid });
+                status_line::ok(
+                    &self.bus,
+                    format!(
+                        "live patch for {bin} queued {} after the change",
+                        status_line::ms(since_change.elapsed())
+                    ),
+                );
+                continue;
+            }
             if let Some(pid) = slot.pid() {
                 status_line::info(&self.bus, format!("stopping {bin} (pid {pid})"));
                 slot.stop(STOP_GRACE);
@@ -168,6 +195,24 @@ impl DevLoop {
                 self.bus
                     .status(slot.settings.bin.clone(), AppState::Crashed { code });
             }
+        }
+        // A live patch the launcher rejected leaves the old code serving;
+        // restart that app so the new generation takes over.
+        let stale: Vec<String> = self
+            .apps
+            .values()
+            .filter(|slot| {
+                slot.settings.live.is_some()
+                    && slot.pid().is_some()
+                    && slot
+                        .live_rejected
+                        .load(std::sync::atomic::Ordering::Relaxed)
+            })
+            .map(|slot| slot.settings.bin.clone())
+            .collect();
+        for bin in stale {
+            status_line::info(&self.bus, format!("live patch rejected; restarting {bin}"));
+            self.restart(&BTreeSet::from([bin]), Instant::now())?;
         }
         // Automatic retries for crashed apps: the exit may come from code the
         // watcher cannot see (own sub-watchers, scripts, generated files), so
