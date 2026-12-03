@@ -180,8 +180,14 @@ pub fn store_usage(root: &Path) -> StoreUsage {
     let manifests = tree_usage(&root.join("manifests"));
     let memo = tree_usage(&root.join("memo"));
     StoreUsage {
-        logical: objects.logical + entries.logical + actions.logical + trees.logical
-            + views.logical + staging.logical + tests.logical + manifests.logical
+        logical: objects.logical
+            + entries.logical
+            + actions.logical
+            + trees.logical
+            + views.logical
+            + staging.logical
+            + tests.logical
+            + manifests.logical
             + memo.logical,
         canonical: objects.logical,
         view: views.logical,

@@ -20,13 +20,6 @@ impl DevLoop {
             let Some(slot) = self.apps.get_mut(bin) else {
                 continue;
             };
-            let Some(binary) = slot.binary.clone() else {
-                status_line::warn(
-                    &self.bus,
-                    format!("no successful build for {bin} yet; waiting for changes"),
-                );
-                continue;
-            };
             let mut env = match &slot.settings.env_file {
                 Some(path) => match env_file::load(path) {
                     Ok(vars) => vars,
@@ -40,11 +33,55 @@ impl DevLoop {
                 },
                 None => Vec::new(),
             };
+            if slot.settings.is_external() {
+                if let Some(pid) = slot.pid() {
+                    status_line::info(&self.bus, format!("stopping {bin} (pid {pid})"));
+                    slot.stop(STOP_GRACE);
+                }
+                for port in process_supervisor::wait_ports_free(&slot.settings.ports, PORT_WAIT) {
+                    status_line::warn(
+                        &self.bus,
+                        format!(
+                            "port {port} still in use after {}; owner:\n{}",
+                            status_line::ms(PORT_WAIT),
+                            process_supervisor::port_owner(port)
+                        ),
+                    );
+                }
+                match slot.start(&self.settings.root, None, env) {
+                    Ok(pid) => status_line::ok(
+                        &self.bus,
+                        format!(
+                            "started {bin} (pid {pid}) {} after the change",
+                            status_line::ms(since_change.elapsed())
+                        ),
+                    ),
+                    Err(err) => {
+                        status_line::error(
+                            &self.bus,
+                            format!("cannot start external application {bin}: {err:#}"),
+                        );
+                        let delay = slot.queue_crash_retry();
+                        status_line::warn(
+                            &self.bus,
+                            format!("retrying {bin} in {}", status_line::ms(delay)),
+                        );
+                    }
+                }
+                continue;
+            }
             if slot.settings.live.is_some() {
                 // The launcher watches the generation's live feed and
                 // applies each published patch in the running process.
                 env.push(("NASPEED_LAZY_APP_LIVE".into(), "1".into()));
             }
+            let Some(binary) = slot.binary.clone() else {
+                status_line::warn(
+                    &self.bus,
+                    format!("no successful build for {bin} yet; waiting for changes"),
+                );
+                continue;
+            };
             if let Err(err) = self.toolchain.validate_staged_binary(bin, &binary) {
                 status_line::error(&self.bus, format!("{err:#}"));
                 continue;
@@ -54,15 +91,16 @@ impl DevLoop {
             let was_running = running_pid.is_some();
             if slot.settings.live.is_some()
                 && let Some(pid) = running_pid
-                && !slot.live_rejected.swap(false, std::sync::atomic::Ordering::Relaxed)
+                && !slot
+                    .live_rejected
+                    .swap(false, std::sync::atomic::Ordering::Relaxed)
             {
                 // The demand build already published this generation's patch
                 // plan through the launcher's live feed; the process applies
                 // it in place when the base and slot layout still match. A
                 // previously rejected patch means stale code is serving, so
                 // that build restarts instead.
-                self.bus
-                    .status(bin.clone(), AppState::Running { pid });
+                self.bus.status(bin.clone(), AppState::Running { pid });
                 status_line::ok(
                     &self.bus,
                     format!(
@@ -86,7 +124,7 @@ impl DevLoop {
                     if was_running && previous_binary.is_file() {
                         slot.binary = Some(previous_binary.clone());
                         if let Err(restart_error) =
-                            slot.start(&self.settings.root, previous_binary, env.clone())
+                            slot.start(&self.settings.root, Some(previous_binary), env.clone())
                         {
                             status_line::error(
                                 &self.bus,
@@ -109,7 +147,7 @@ impl DevLoop {
                     ),
                 );
             }
-            match slot.start(&self.settings.root, binary, env) {
+            match slot.start(&self.settings.root, Some(binary), env) {
                 Ok(pid) => status_line::ok(
                     &self.bus,
                     format!(
@@ -117,7 +155,14 @@ impl DevLoop {
                         status_line::ms(since_change.elapsed())
                     ),
                 ),
-                Err(err) => status_line::error(&self.bus, format!("{err:#}")),
+                Err(err) => {
+                    status_line::error(&self.bus, format!("{err:#}"));
+                    let delay = slot.queue_crash_retry();
+                    status_line::warn(
+                        &self.bus,
+                        format!("retrying {bin} in {}", status_line::ms(delay)),
+                    );
+                }
             }
         }
         Ok(())
@@ -127,13 +172,26 @@ impl DevLoop {
         for slot in self.apps.values_mut() {
             if let Some(status) = slot.try_wait()? {
                 let code = status.code();
-                status_line::warn(
-                    &self.bus,
-                    format!(
-                        "{} exited ({status}); waiting for changes",
-                        slot.settings.bin
-                    ),
-                );
+                if code == Some(0) {
+                    // A clean exit ends the app's session; edits wake it again.
+                    status_line::warn(
+                        &self.bus,
+                        format!(
+                            "{} exited ({status}); waiting for changes",
+                            slot.settings.bin
+                        ),
+                    );
+                } else {
+                    let delay = slot.queue_crash_retry();
+                    status_line::warn(
+                        &self.bus,
+                        format!(
+                            "{} exited ({status}); restarting in {}",
+                            slot.settings.bin,
+                            status_line::ms(delay)
+                        ),
+                    );
+                }
                 self.bus
                     .status(slot.settings.bin.clone(), AppState::Crashed { code });
             }
@@ -146,13 +204,29 @@ impl DevLoop {
             .filter(|slot| {
                 slot.settings.live.is_some()
                     && slot.pid().is_some()
-                    && slot.live_rejected.load(std::sync::atomic::Ordering::Relaxed)
+                    && slot
+                        .live_rejected
+                        .load(std::sync::atomic::Ordering::Relaxed)
             })
             .map(|slot| slot.settings.bin.clone())
             .collect();
         for bin in stale {
             status_line::info(&self.bus, format!("live patch rejected; restarting {bin}"));
             self.restart(&BTreeSet::from([bin]), Instant::now())?;
+        }
+        // Automatic retries for crashed apps: the exit may come from code the
+        // watcher cannot see (own sub-watchers, scripts, generated files), so
+        // keep retrying until a start succeeds or a stop request clears it.
+        let due: BTreeSet<String> = self
+            .apps
+            .iter()
+            .filter(|(_, slot)| {
+                (slot.binary.is_some() || slot.settings.is_external()) && slot.retry_due()
+            })
+            .map(|(bin, _)| bin.clone())
+            .collect();
+        if !due.is_empty() && !shutdown_requested() {
+            self.restart(&due, Instant::now())?;
         }
         if let Some(tests) = self.tests.as_mut()
             && tests.poll()?.is_some()

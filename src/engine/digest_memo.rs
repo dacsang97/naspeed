@@ -54,10 +54,7 @@ impl StatSignature {
         if self.mtime_ns == i64::MIN {
             return true;
         }
-        let Ok(now_ns) = now
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as i64)
-        else {
+        let Ok(now_ns) = now.duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i64) else {
             // Our own clock is before the epoch; every mtime is "future".
             return true;
         };
@@ -213,8 +210,13 @@ impl DigestMemo {
         // would memoize describes different bytes — return the digest
         // (it is honest) but do not trust it next time.
         if stat_signature(path).is_ok_and(|after| after == signature) {
-            self.entries
-                .insert(path.to_path_buf(), Entry { signature, digest: digest.clone() });
+            self.entries.insert(
+                path.to_path_buf(),
+                Entry {
+                    signature,
+                    digest: digest.clone(),
+                },
+            );
         } else {
             self.entries.remove(path);
         }
@@ -227,9 +229,7 @@ impl DigestMemo {
         match self.probe(path) {
             FileProbe::Same => Ok(None),
             FileProbe::Changed => self.digest(path).map(Some),
-            FileProbe::Missing => {
-                Err(io::Error::new(io::ErrorKind::NotFound, "input disappeared"))
-            }
+            FileProbe::Missing => Err(io::Error::new(io::ErrorKind::NotFound, "input disappeared")),
         }
     }
 
@@ -241,6 +241,10 @@ impl DigestMemo {
 
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 }
 
@@ -292,10 +296,7 @@ mod tests {
         drop(f);
         filetime::set_file_mtime(&path, stamp).unwrap();
         let digest = memo.digest(&path).unwrap();
-        assert_eq!(
-            digest,
-            blake3::hash(b"two").to_hex().to_string()
-        );
+        assert_eq!(digest, blake3::hash(b"two").to_hex().to_string());
     }
 
     #[test]

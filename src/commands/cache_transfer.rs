@@ -228,9 +228,8 @@ fn export_aux_caches(
         }
         let dst = transfer.join(&rel);
         let report = reports.entry(family).or_default();
-        let same = std::fs::metadata(&dst).is_ok_and(|m| {
-            m.len() == size && m.modified().ok().is_some_and(|dm| dm >= mtime)
-        });
+        let same = std::fs::metadata(&dst)
+            .is_ok_and(|m| m.len() == size && m.modified().ok().is_some_and(|dm| dm >= mtime));
         if !same {
             let tmp = temp_sibling(&dst)?;
             crate::store::cow_copy::clone_or_copy(&src, &tmp, crate::config::CowMode::Auto)

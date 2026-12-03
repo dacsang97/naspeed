@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 #[derive(Debug, Args)]
 pub struct PatchArgs {
-    /// Cargo bin target name to repatch (e.g. `native-rpc`).
+    /// Cargo bin target name to repatch (e.g. `my-app`).
     #[arg(long)]
     pub bin: Option<String>,
     /// Cargo target directory (defaults to `target/debug/deps` discovery).
@@ -32,7 +32,10 @@ struct Plan {
 
 fn parse_plan(bytes: &[u8]) -> Result<Plan> {
     let fields: Vec<&[u8]> = bytes.split(|b| *b == 0).collect();
-    if fields.len() < 3 || fields.len() % 2 != 0 || !fields.last().is_some_and(|f| f.is_empty()) {
+    if fields.len() < 3
+        || !fields.len().is_multiple_of(2)
+        || !fields.last().is_some_and(|f| f.is_empty())
+    {
         bail!("invalid patch plan");
     }
     let base = String::from_utf8_lossy(fields[0]).into_owned();
@@ -109,7 +112,9 @@ fn link_env(generation: &Path) -> Result<BTreeMap<String, String>> {
 fn find_tools() -> Result<(PathBuf, PathBuf)> {
     // `nasc` and `naspeed-lazy-launch` live next to the naspeed binary when
     // installed via `make lazy-driver` or dev-install.
-    let exe = std::env::current_exe()?.canonicalize().unwrap_or_else(|_| std::env::current_exe().unwrap());
+    let exe = std::env::current_exe()?
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::current_exe().unwrap());
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(parent) = exe.parent() {
         dirs.push(parent.to_path_buf());
@@ -126,15 +131,14 @@ fn find_tools() -> Result<(PathBuf, PathBuf)> {
             return Ok((nasc, launch));
         }
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    for dir in [
-        home.join(".local/bin/function-tools"),
-    ] {
-        let nasc = dir.join("nasc");
-        let launch = dir.join("naspeed-lazy-launch");
-        if nasc.is_file() && launch.is_file() {
-            return Ok((nasc, launch));
-        }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let dir = home.join(".local/bin/function-tools");
+    let nasc = dir.join("nasc");
+    let launch = dir.join("naspeed-lazy-launch");
+    if nasc.is_file() && launch.is_file() {
+        return Ok((nasc, launch));
     }
     bail!("nasc + naspeed-lazy-launch not found; run `make lazy-driver`")
 }
@@ -149,7 +153,10 @@ pub fn run(args: &PatchArgs) -> Result<u8> {
     let lazy = deps.join(".naspeed-lazy");
     let live = lazy.join("live");
     if !live.is_dir() {
-        bail!("no .naspeed-lazy/live under {}; run `ns build --lazy-ir` first", lazy.display());
+        bail!(
+            "no .naspeed-lazy/live under {}; run `ns build --lazy-ir` first",
+            lazy.display()
+        );
     }
 
     // Find the live entry for the requested binary and the generation whose
@@ -320,9 +327,7 @@ pub fn run(args: &PatchArgs) -> Result<u8> {
             })
             .unwrap_or(false);
         if !impl_ll.is_file() && changed {
-            bail!(
-                "body for `{name}` is not compilable by nasc; run `ns build --lazy-ir`"
-            );
+            bail!("body for `{name}` is not compilable by nasc; run `ns build --lazy-ir`");
         }
         let image = if impl_ll.is_file() {
             let obj = work.join(format!("impl-{i}.o"));
@@ -364,8 +369,13 @@ pub fn run(args: &PatchArgs) -> Result<u8> {
                     .context("link-env std path has no parent")?;
                 let status = Command::new(linker)
                     .args([
-                        "-flavor", "darwin", "-dylib", "-arch", "arm64",
-                        "-platform_version", "macos",
+                        "-flavor",
+                        "darwin",
+                        "-dylib",
+                        "-arch",
+                        "arm64",
+                        "-platform_version",
+                        "macos",
                     ])
                     .arg(version)
                     .arg(version)

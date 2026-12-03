@@ -165,11 +165,7 @@ fn symlink_stays_inside(root: &Path, link: &Path) -> std::io::Result<bool> {
     if target.is_absolute() {
         return Ok(false);
     }
-    let resolved = link
-        .parent()
-        .unwrap_or(root)
-        .join(&target)
-        .canonicalize()?;
+    let resolved = link.parent().unwrap_or(root).join(&target).canonicalize()?;
     let root = root.canonicalize()?;
     Ok(resolved.starts_with(&root))
 }
@@ -177,11 +173,7 @@ fn symlink_stays_inside(root: &Path, link: &Path) -> std::io::Result<bool> {
 /// Commit `native`'s on-disk outputs. On success publishes the record;
 /// undeclared outputs (or, on a failed run, missing declared files)
 /// reject publication without touching the store.
-pub fn finish(
-    mut staging: Staging,
-    spec: &ActionSpec,
-    native: NativeOutcome,
-) -> Result<Finish> {
+pub fn finish(mut staging: Staging, spec: &ActionSpec, native: NativeOutcome) -> Result<Finish> {
     let key = spec.key();
 
     // Every file/symlink on disk must sit under a declared output —
@@ -214,11 +206,10 @@ pub fn finish(
     }
     if !undeclared.is_empty() {
         let _ = std::fs::remove_dir_all(&staging.dir);
-        if let Some(l) = staging.lease.take() { l.release(); }
-        return Ok(Finish::Rejected {
-            native,
-            undeclared,
-        });
+        if let Some(l) = staging.lease.take() {
+            l.release();
+        }
+        return Ok(Finish::Rejected { native, undeclared });
     }
 
     // Collect entries under each declared path that exists.
@@ -238,7 +229,9 @@ pub fn finish(
         // A successful action that did not produce what it declared is not
         // cacheable output; report it as rejected-for-publication.
         let _ = std::fs::remove_dir_all(&staging.dir);
-        if let Some(l) = staging.lease.take() { l.release(); }
+        if let Some(l) = staging.lease.take() {
+            l.release();
+        }
         return Ok(Finish::Rejected {
             native,
             undeclared: missing
@@ -319,7 +312,9 @@ pub fn finish(
     action_cache::store_result(&staging.store, &key, &result)?;
 
     let _ = std::fs::remove_dir_all(&staging.dir);
-    if let Some(l) = staging.lease.take() { l.release(); }
+    if let Some(l) = staging.lease.take() {
+        l.release();
+    }
     Ok(Finish::Published(result))
 }
 

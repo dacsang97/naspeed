@@ -13,8 +13,8 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use super::{key_lock, tree, Store};
-use crate::engine::action_result::{ActionResult, ACTION_RESULT_VERSION};
+use super::{Store, key_lock, tree};
+use crate::engine::action_result::{ACTION_RESULT_VERSION, ActionResult};
 
 /// Outcome of `lookup`: hit, or a typed miss (never a partially-valid
 /// record). Fail-closed: every reason below removes/quarantines the record
@@ -40,6 +40,7 @@ pub enum Miss {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Lookup {
     Hit(ActionResult, tree::Tree),
     Miss(Miss),
@@ -132,10 +133,7 @@ fn quarantine(path: &Path) {
 /// Write a stream's bytes as a store object and return its `StreamRef`
 /// shape (digest, size) — same ordering invariant as everything else:
 /// object first, record later.
-pub fn put_bytes(
-    store: &Store,
-    bytes: &[u8],
-) -> Result<crate::engine::action_result::StreamRef> {
+pub fn put_bytes(store: &Store, bytes: &[u8]) -> Result<crate::engine::action_result::StreamRef> {
     let digest = blake3::hash(bytes).to_hex().to_string();
     if !verify_object(store, &digest, bytes.len() as u64) {
         let tmp = store.tmp_path("a");
@@ -167,8 +165,7 @@ pub fn store_result(store: &Store, key: &str, result: &ActionResult) -> Result<(
     let _lock = action_lock(store, key)?;
     debug_assert!(result.action_key == key);
     // Verify referential integrity before making the record visible.
-    if !result.output_tree.is_empty() && tree::read_verified(store, &result.output_tree).is_none()
-    {
+    if !result.output_tree.is_empty() && tree::read_verified(store, &result.output_tree).is_none() {
         anyhow::bail!("output tree {} not verified", result.output_tree);
     }
     if !verify_streams(store, result) {
@@ -201,4 +198,3 @@ pub fn validate_record(bytes: &[u8], key: &str) -> Result<ActionResult, Miss> {
     }
     Ok(r)
 }
-

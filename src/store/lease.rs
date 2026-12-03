@@ -93,12 +93,7 @@ fn new_id() -> String {
 
 /// Hold a lease on `key`. The file's exclusive lock is the liveness signal:
 /// `is_live` sees it held until this process exits or releases.
-pub fn acquire(
-    store: &Store,
-    key: &str,
-    purpose: Purpose,
-    guards: &[String],
-) -> Result<Lease> {
+pub fn acquire(store: &Store, key: &str, purpose: Purpose, guards: &[String]) -> Result<Lease> {
     let dir = store.lease_dir(key);
     fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let file = dir.join(format!("{}.{}", new_id(), LEASE_EXT));
@@ -173,7 +168,10 @@ pub fn active(store: &Store, grace: Duration) -> Vec<(String, PathBuf, Option<Le
 
 /// The keys behind every active lease.
 pub fn active_keys(store: &Store, grace: Duration) -> std::collections::HashSet<String> {
-    active(store, grace).into_iter().map(|(k, _, _)| k).collect()
+    active(store, grace)
+        .into_iter()
+        .map(|(k, _, _)| k)
+        .collect()
 }
 
 /// Extra object digests guarded by active leases (info may be absent or
@@ -191,12 +189,8 @@ pub fn id_active(store: &Store, id: &str, grace: Duration) -> bool {
     let Ok(keys) = fs::read_dir(store.leases_dir()) else {
         return false;
     };
-    keys.flatten().any(|key_dir| {
-        file_live(
-            &key_dir.path().join(format!("{id}.{LEASE_EXT}")),
-            grace,
-        )
-    })
+    keys.flatten()
+        .any(|key_dir| file_live(&key_dir.path().join(format!("{id}.{LEASE_EXT}")), grace))
 }
 
 /// Remove dead lease files (and idle `write.lock` files + empty key dirs)
@@ -296,7 +290,8 @@ mod tests {
     #[test]
     fn write_lock_is_not_a_lease() {
         let (_d, s) = store();
-        let _lock = crate::store::key_lock::lock(&s.action_lock_path(KEY), Mode::Exclusive).unwrap();
+        let _lock =
+            crate::store::key_lock::lock(&s.action_lock_path(KEY), Mode::Exclusive).unwrap();
         assert!(active(&s, Duration::ZERO).is_empty());
     }
 

@@ -104,7 +104,11 @@ pub fn check(
                 && t.value
                     .as_deref()
                     .and_then(|v| v.to_str())
-                    .is_some_and(|v| v.starts_with("profile-use=") || v == "save-temps" || v.starts_with("save-temps=")))
+                    .is_some_and(|v| {
+                        v.starts_with("profile-use=")
+                            || v == "save-temps"
+                            || v.starts_with("save-temps=")
+                    }))
     }) {
         return Err("unkeyed sysroot/profile-use/save-temps".into());
     }

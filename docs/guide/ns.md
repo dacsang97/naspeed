@@ -292,9 +292,10 @@ code). A failed build leaves the old processes serving and keeps tests from
 starting.
 
 `--bin` is repeatable and overrides configured selections. `--all` selects
-every project binary and cannot be combined with `--bin`. If neither is
-provided, `[dev].bins` is used; legacy `[dev].bin` remains supported. Arguments
-after `--` replace configured arguments and require exactly one selected bin.
+every project binary and configured external app and cannot be combined with
+`--bin`. If neither is provided, `[dev].bins` is used; legacy `[dev].bin`
+remains supported. Arguments after `--` replace configured arguments and
+require exactly one selected build-graph binary.
 
 ```toml
 [dev]
@@ -318,7 +319,34 @@ them per binary. Source changes build the selected binaries once, then restart
 only apps whose package or dependency changed. Manifest changes affect every
 selected app. An app's own environment file restarts only that app; another
 watched runtime file restarts all selected apps. A failed build keeps existing
-processes alive. Files observed during the cycle run in the next cycle.
+processes alive. Files observed during the cycle run in the next cycle. An app
+that exits nonzero restarts itself after a short backoff (1s up to 30s), so a
+crash from inputs the watcher cannot see - a sub-watch generated file, a
+script, an editor fix the watcher missed - recovers without restarting
+`ns dev`; a clean exit waits for the next change.
+
+### External commands
+
+Use an external app for a command that owns its own reload:
+
+```toml
+[dev]
+bins = ["api", "web"]
+
+[dev.apps.web]
+command = ["npm", "run", "dev"]
+cwd = "web"
+reload = "external"
+```
+
+All three fields are required. `command` is an argument array, not a shell
+string. `cwd` must be an existing directory inside the workspace. Use `.` for
+the workspace root. Put arguments in `command`, not `args`; `package` is not
+supported for external apps. `env_file` and `ports` still apply.
+
+`ns dev` captures output, retries crashes, and stops the command's process
+tree on shutdown. Manual restart still works. File changes, including changes
+to the app's environment file, do not build or restart it.
 
 `[dev.apps.<bin>]` also accepts `live`, a list of 1-64 Rust function names to
 hot-patch in the running process instead of restarting it:
@@ -388,11 +416,12 @@ pipeline; if an app name would collide with it or another assigned filename,
 `app-` is prefixed repeatedly until that session's name is unique.
 
 An interactive stdin/stdout starts the TUI; `--no-tui` or redirected streams
-use plain output, with app lines prefixed by binary on stdout and status/build
-lines on stderr. With a single app its lines carry no `[bin]` prefix, in plain
-output, the TUI and copied text alike. Cargo progress streams as build lines
-while a build runs. Go diagnostics are reported together when a build fails,
-so multi-line compiler and module hints remain intact.
+use plain output. App, build, test, and status logs all go to stdout, so a
+single pipe captures the dev session log. With a single app its lines carry
+no `[bin]` prefix, in plain output, the TUI and copied text alike. Cargo
+progress streams as build lines while a build runs. Go diagnostics are
+reported together when a build fails, so multi-line compiler and module hints
+remain intact.
 
 The TUI's header holds the tabs (All, one per bin, and build, which shows the
 compiler's and `--test` output and turns red when a build fails; click one, or

@@ -10,10 +10,10 @@
 //! digest-memo races) run as part of this target too.
 
 #![cfg(unix)]
+#![allow(dead_code, unused_imports)]
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -27,19 +27,19 @@ mod project {
 
 mod dev;
 
-#[path = "../src/engine/graph.rs"]
-mod graph;
 #[path = "../src/engine/digest_memo.rs"]
 mod digest_memo;
-#[path = "../src/engine/service.rs"]
-mod service;
+#[path = "../src/engine/graph.rs"]
+mod graph;
 #[path = "../src/engine/protocol.rs"]
 mod protocol;
+#[path = "../src/engine/service.rs"]
+mod service;
 
 use digest_memo::DigestMemo;
-use graph::{ActionId, ActionKind, EngineGraph, Plan};
-use protocol::{ErrorCode, Message};
-use service::{Client, DEFAULT_IDLE, in_process_plan, plan_or_fallback, serve, try_acquire};
+use graph::{ActionId, EngineGraph};
+use protocol::Message;
+use service::{Client, in_process_plan, plan_or_fallback, serve, try_acquire};
 
 const NO_OP_BUDGET: Duration = Duration::from_millis(500);
 
@@ -57,9 +57,7 @@ fn have_go() -> bool {
 }
 
 fn go_bench_repo() -> Option<PathBuf> {
-    let path = std::env::var_os("NASPEED_GO_REPO")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/Users/evan1/Documents/Code/seller-ai/sale-agent-go"));
+    let path = PathBuf::from(std::env::var_os("NASPEED_GO_REPO")?);
     (path.join("go.mod").is_file() && have_go()).then_some(path)
 }
 
@@ -102,7 +100,14 @@ fn noop_plan_is_fast_and_invalidates_nothing_rust() {
     let plan = graph.plan(&[], &mut memo);
     let elapsed = start.elapsed();
     eprintln!("[timing] ns_project noop plan: {elapsed:?}");
-    assert!(plan.is_noop(), "unexpected invalidations: {}", names(&plan.actions).into_iter().collect::<Vec<_>>().join(","));
+    assert!(
+        plan.is_noop(),
+        "unexpected invalidations: {}",
+        names(&plan.actions)
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(",")
+    );
     assert!(elapsed <= NO_OP_BUDGET, "no-op plan took {elapsed:?}");
 }
 
@@ -167,7 +172,13 @@ fn noop_plan_timing_both_repositories() {
     let store_path = store.path().to_path_buf();
     let handle = std::thread::spawn({
         let store_path = store_path.clone();
-        move || serve(&store_path, Duration::from_secs(30), &AtomicBool::new(false))
+        move || {
+            serve(
+                &store_path,
+                Duration::from_secs(30),
+                &AtomicBool::new(false),
+            )
+        }
     });
     wait_for_socket(store.path());
     let repo = fixture("ns_project");
@@ -180,7 +191,7 @@ fn noop_plan_timing_both_repositories() {
     assert!(start.elapsed() <= NO_OP_BUDGET);
     client.shutdown().unwrap();
     let _ = handle.join();
-    let _ = stop.store(false, Ordering::Relaxed);
+    stop.store(false, Ordering::Relaxed);
 
     rows.push(Row {
         repo: repo.display().to_string(),
@@ -335,7 +346,10 @@ fn go_semantics_survive_normalization() {
     assert!(got.contains("C:example.test/svc/internal/testutil"));
     assert!(got.contains("T:example.test/svc/internal/greet"));
     assert!(got.contains("T:example.test/svc/cmd/api"));
-    assert!(!got.contains("C:example.test/svc/internal/greet"), "{got:?}");
+    assert!(
+        !got.contains("C:example.test/svc/internal/greet"),
+        "{got:?}"
+    );
     assert!(!got.contains("L:api"), "{got:?}");
 
     // A test file change invalidates the test action, not the compile.
@@ -399,7 +413,10 @@ fn crashed_service_falls_back_with_same_plan() {
     let root = fixture("ns_project");
     let changes = vec![root.join("crates/greeter/src/lib.rs")];
     let plan = plan_or_fallback(&root, store.path(), &changes).unwrap();
-    assert_eq!(plan, in_process_plan(&root, store.path(), &changes).unwrap());
+    assert_eq!(
+        plan,
+        in_process_plan(&root, store.path(), &changes).unwrap()
+    );
 }
 
 /// A service speaking a different protocol version gets an Error on the
@@ -426,9 +443,15 @@ fn version_mismatched_service_falls_back_with_same_plan() {
     });
     let root = fixture("ns_project");
     let changes = vec![root.join("crates/greeter/src/lib.rs")];
-    assert!(Client::connect(store.path()).is_err(), "wrong-version service must be refused");
+    assert!(
+        Client::connect(store.path()).is_err(),
+        "wrong-version service must be refused"
+    );
     let plan = plan_or_fallback(&root, store.path(), &changes).unwrap();
-    assert_eq!(plan, in_process_plan(&root, store.path(), &changes).unwrap());
+    assert_eq!(
+        plan,
+        in_process_plan(&root, store.path(), &changes).unwrap()
+    );
     drop(fake);
 }
 
@@ -523,15 +546,10 @@ fn watcher_journal_records_normalized_batches() {
     std::fs::write(root.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
     std::fs::write(root.join("target-junk"), "x").unwrap();
     let (bus, _rx) = dev::log_bus::LogBus::channel();
-    let filter = dev::file_watcher::WatchFilter::new(
-        &root,
-        &[PathBuf::from("src")],
-        &[],
-        &[],
-    )
-    .unwrap();
-    let watcher = dev::file_watcher::FileWatcher::start(&root, &[PathBuf::from("src")], filter, bus)
-        .unwrap();
+    let filter =
+        dev::file_watcher::WatchFilter::new(&root, &[PathBuf::from("src")], &[], &[]).unwrap();
+    let watcher =
+        dev::file_watcher::FileWatcher::start(&root, &[PathBuf::from("src")], filter, bus).unwrap();
     std::fs::write(root.join("src/lib.rs"), "pub fn f() { changed() }\n").unwrap();
     let batch = watcher.next_batch(Duration::from_secs(10)).unwrap();
     assert!(batch.iter().any(|p| p.ends_with("src/lib.rs")), "{batch:?}");
@@ -540,7 +558,3 @@ fn watcher_journal_records_normalized_batches() {
     assert!(journal[0].paths.contains(&PathBuf::from("src/lib.rs")));
     assert!(watcher.drain_journal().is_empty());
 }
-
-
-
-

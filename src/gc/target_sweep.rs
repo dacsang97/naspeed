@@ -279,7 +279,12 @@ pub fn sweep_profile(
         }
     }
     sweep_incremental(&profile.join("incremental"), max_age, dry_run, &mut stats);
-    sweep_split_cache(&profile.join("deps").join(".naspeed-split"), max_age, dry_run, &mut stats);
+    sweep_split_cache(
+        &profile.join("deps").join(".naspeed-split"),
+        max_age,
+        dry_run,
+        &mut stats,
+    );
     sweep_check_dirs(profile, dry_run, &mut stats);
     Ok(stats)
 }
@@ -314,9 +319,8 @@ fn sweep_split_cache(dir: &Path, max_age: Option<Duration>, dry_run: bool, stats
         if from_newest < keep_recent {
             continue;
         }
-        let expired = max_age.is_some_and(|age| {
-            now.duration_since(mtime).is_ok_and(|elapsed| elapsed > age)
-        });
+        let expired =
+            max_age.is_some_and(|age| now.duration_since(mtime).is_ok_and(|elapsed| elapsed > age));
         if from_newest >= max_bundles || expired {
             remove(&path, dry_run, stats);
             let files_manifest = path.with_extension("files");
@@ -433,13 +437,11 @@ fn sweep_incremental(dir: &Path, max_age: Option<Duration>, dry_run: bool, stats
     for (_, mut variants) in by_crate {
         variants.sort();
         // Always keep the newest variant unless it itself exceeds `max_age`.
-        if let Some((newest_mtime, newest_path)) = variants.pop() {
-            if max_age.is_some_and(|age| {
-                now.duration_since(newest_mtime).is_ok_and(|e| e > age)
-            }) {
-                remove(&newest_path, dry_run, stats);
-                stats.incremental_sessions_removed += 1;
-            }
+        if let Some((newest_mtime, newest_path)) = variants.pop()
+            && max_age.is_some_and(|age| now.duration_since(newest_mtime).is_ok_and(|e| e > age))
+        {
+            remove(&newest_path, dry_run, stats);
+            stats.incremental_sessions_removed += 1;
         }
         // Older superseded `<crate>-<hash>` variants: reclaim once older than
         // 24h (or `max_age` if shorter).

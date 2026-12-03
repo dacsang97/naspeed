@@ -63,8 +63,10 @@ pub fn encoder<R: Read>(
     size: u64,
     level: i32,
 ) -> io::Result<zstd::stream::read::Encoder<'static, BufReader<R>>> {
-    let mut enc =
-        zstd::stream::read::Encoder::with_buffer(BufReader::with_capacity(BUF_BYTES, reader), level)?;
+    let mut enc = zstd::stream::read::Encoder::with_buffer(
+        BufReader::with_capacity(BUF_BYTES, reader),
+        level,
+    )?;
     enc.include_contentsize(true)?;
     enc.set_pledged_src_size(Some(size))?;
     // blake3 of the decompressed bytes is the integrity check.

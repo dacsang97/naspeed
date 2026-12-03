@@ -240,7 +240,10 @@ pub fn run(args: TestArgs) -> Result<u8> {
         }
     });
     if let Some(ref rec) = record_ctx {
-        cmd.env(crate::engine::direct_build::RECORD_PLAN_ENV, &rec.units_file);
+        cmd.env(
+            crate::engine::direct_build::RECORD_PLAN_ENV,
+            &rec.units_file,
+        );
         cmd.env(
             crate::engine::direct_build::RECORD_TEST_BINS_ENV,
             &rec.bins_file,
@@ -430,7 +433,10 @@ fn write_summary(
 
 /// One binary's line in the `--summarize` file, if one was asked for.
 fn summarize(entry: serde_json::Value, summary_path: Option<&Path>) {
-    let env_path = summary_path.is_none().then(|| std::env::var_os(SUMMARY_ENV)).flatten();
+    let env_path = summary_path
+        .is_none()
+        .then(|| std::env::var_os(SUMMARY_ENV))
+        .flatten();
     let Some(path) = summary_path.or_else(|| env_path.as_deref().map(Path::new)) else {
         return;
     };

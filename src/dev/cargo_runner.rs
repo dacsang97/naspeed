@@ -43,9 +43,9 @@ pub(crate) fn dev_driver() -> Option<PathBuf> {
     ] {
         if let Some(driver) = std::env::var_os(var) {
             let driver = PathBuf::from(driver);
-            let name_ok = driver
-                .file_name()
-                .is_some_and(|n| n == file_name || (var == "NASPEED_LAZY_RUN_DRIVER" && n == "naspeed-rustc-lazy"));
+            let name_ok = driver.file_name().is_some_and(|n| {
+                n == file_name || (var == "NASPEED_LAZY_RUN_DRIVER" && n == "naspeed-rustc-lazy")
+            });
             if driver.is_absolute() && name_ok && driver.is_file() {
                 // `ns dev` needs demand IR for dep-image natives; a lazy
                 // path upgrades to its demand sibling when one was built.
@@ -60,7 +60,11 @@ pub(crate) fn dev_driver() -> Option<PathBuf> {
             }
         }
     }
-    for file_name in ["naspeed-rustc-demand", "naspeed-rustc-lazy", "naspeed-rustc-split"] {
+    for file_name in [
+        "naspeed-rustc-demand",
+        "naspeed-rustc-lazy",
+        "naspeed-rustc-split",
+    ] {
         for dir in [
             std::env::current_exe()
                 .ok()
@@ -74,10 +78,10 @@ pub(crate) fn dev_driver() -> Option<PathBuf> {
             }),
             Some(crate::config::config_dir().join("bin")),
         ] {
-            if let Some(candidate) = dir.map(|d| d.join(file_name)) {
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
+            if let Some(candidate) = dir.map(|d| d.join(file_name))
+                && candidate.is_file()
+            {
+                return Some(candidate);
             }
         }
     }

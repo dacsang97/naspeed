@@ -94,7 +94,7 @@ pub struct DevConfig {
     pub ignore: Vec<String>,
     /// Ports that must be free before an app starts.
     pub ports: Vec<u16>,
-    /// Per-binary command and environment overrides.
+    /// Per-application build or external-command overrides.
     pub apps: BTreeMap<String, AppConfig>,
     /// `true` uses target/ns-dev, `false` disables logs, a path overrides it.
     pub log_dir: LogDir,
@@ -114,6 +114,18 @@ pub struct AppConfig {
     /// dev build hot-patches in the running process instead of restarting.
     /// Requires `make lazy-driver`; at most one app may set it.
     pub live: Option<Vec<String>>,
+    /// Complete argv for a command supervised without source-driven reloads.
+    pub command: Option<Vec<String>>,
+    /// Workspace-relative working directory for `command`.
+    pub cwd: Option<PathBuf>,
+    /// Must be `external` when `command` is set.
+    pub reload: Option<ReloadMode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReloadMode {
+    External,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

@@ -288,13 +288,7 @@ impl Job<'_> {
         };
         let restore_started = Instant::now();
         let (key, entry) = manifest.all_env_deps().find_map(|deps| {
-            let key = cache_key::tier2(
-                &self.tier1,
-                deps,
-                &self.env,
-                &self.placeholders,
-                &self.cwd,
-            );
+            let key = cache_key::tier2(&self.tier1, deps, &self.env, &self.placeholders, &self.cwd);
             let entry = if self.rust_action_cache {
                 rust::read(
                     &self.store,
@@ -836,8 +830,8 @@ impl Job<'_> {
             return Ok(false);
         }
 
-        let Some(exe) = crate::engine::direct_build::wrapper_exe()
-            .or_else(|| std::env::current_exe().ok())
+        let Some(exe) =
+            crate::engine::direct_build::wrapper_exe().or_else(|| std::env::current_exe().ok())
         else {
             let _ = std::fs::remove_dir_all(&stage_dir);
             return Ok(false);
@@ -1011,7 +1005,9 @@ impl Job<'_> {
                     let path = self.cwd.join(self.placeholders.decode(path));
                     let mtime = std::fs::metadata(&path)
                         .and_then(|m| m.modified())
-                        .with_context(|| format!("{} disappeared during the compile", path.display()))?;
+                        .with_context(|| {
+                            format!("{} disappeared during the compile", path.display())
+                        })?;
                     if edited_during(mtime, started) {
                         bail!("{} changed during the compile", path.display());
                     }
@@ -1273,8 +1269,8 @@ fn replay(entry: &Entry, ph: &Placeholders, stderr_mode: &StderrMode) {
         let _ = out.write_all(ph.decode(&entry.stdout).as_bytes());
         let _ = out.flush();
     }
-    let mut err = (!matches!(stderr_mode, StderrMode::CaptureRustcJson(_)))
-        .then(|| std::io::stderr().lock());
+    let mut err =
+        (!matches!(stderr_mode, StderrMode::CaptureRustcJson(_))).then(|| std::io::stderr().lock());
     for line in entry.stderr.split_inclusive('\n') {
         let decoded = if line.starts_with('{') {
             ph.decode_json(line)
@@ -1557,13 +1553,8 @@ fn finish_async_executable_store(mut job: AsyncExecutableJob) -> Result<()> {
         &scope,
     )?;
 
-    let (key, tier2_fields) = cache_key::tier2_traced(
-        &job.tier1,
-        &job.env_deps,
-        &job.env,
-        &placeholders,
-        &job.cwd,
-    );
+    let (key, tier2_fields) =
+        cache_key::tier2_traced(&job.tier1, &job.env_deps, &job.env, &placeholders, &job.cwd);
 
     // Re-verify local sources and link inputs didn't change during/after compile
     // before committing the async entry (prevents any stale-key race if the user

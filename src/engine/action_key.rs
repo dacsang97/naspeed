@@ -102,10 +102,7 @@ mod tests {
 
     fn spec() -> ActionSpec {
         let mut env = BTreeMap::new();
-        env.insert(
-            "CFLAGS".to_owned(),
-            ActionSpec::env_value_hash("-O2 -fPIC"),
-        );
+        env.insert("CFLAGS".to_owned(), ActionSpec::env_value_hash("-O2 -fPIC"));
         env.insert(
             "TARGET".to_owned(),
             ActionSpec::env_value_hash("aarch64-apple-darwin"),
@@ -206,11 +203,7 @@ mod tests {
         a.set_env("AA_FIRST", "secret-2");
         let hex = encode_hex(&a);
         assert!(hex.find("736563726574").is_none(), "raw env value leaked");
-        let pos_last = a
-            .env
-            .keys()
-            .position(|k| k == "ZZ_LAST")
-            .unwrap();
+        let pos_last = a.env.keys().position(|k| k == "ZZ_LAST").unwrap();
         let pos_first = a.env.keys().position(|k| k == "AA_FIRST").unwrap();
         assert!(pos_first < pos_last);
     }

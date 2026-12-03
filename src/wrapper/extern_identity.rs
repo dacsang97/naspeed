@@ -262,7 +262,7 @@ mod tests {
         let mut out = Vec::new();
         if bsd {
             let mut nbytes = name.as_bytes().to_vec();
-            while nbytes.len() % 4 != 0 {
+            while !nbytes.len().is_multiple_of(4) {
                 nbytes.push(0);
             }
             let total = nbytes.len() + data.len();

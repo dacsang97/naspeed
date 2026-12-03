@@ -356,9 +356,7 @@ impl GoGraph {
                 bins: self
                     .bins
                     .iter()
-                    .filter(|(_, owners)| {
-                        owners.iter().any(|o| o == &package.import_path)
-                    })
+                    .filter(|(_, owners)| owners.iter().any(|o| o == &package.import_path))
                     .map(|(name, _)| name.clone())
                     .collect(),
                 test_files: package.test_files.clone(),

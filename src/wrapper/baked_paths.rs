@@ -47,8 +47,8 @@ fn escape_regex_bytes(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
         match b {
-            b'\\' | b'.' | b'+' | b'*' | b'?' | b'(' | b')' | b'|' | b'[' | b']' | b'{'
-            | b'}' | b'^' | b'$' | b'-' => {
+            b'\\' | b'.' | b'+' | b'*' | b'?' | b'(' | b')' | b'|' | b'[' | b']' | b'{' | b'}'
+            | b'^' | b'$' | b'-' => {
                 out.push('\\');
                 out.push(b as char);
             }
@@ -124,9 +124,7 @@ fn scan(
                 }
             }
             let eof = n == 0;
-            if !all_found
-                && let Some(re) = &re
-            {
+            if !all_found && let Some(re) = &re {
                 // Matches starting at `limit` or later may be cut off; they are
                 // looked at with the next chunk.
                 let limit = if eof {

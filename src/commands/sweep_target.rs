@@ -60,6 +60,7 @@ pub fn touch(profile_dir: &Path) {
     let stamp = stamp_path(profile_dir);
     let _ = std::fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .write(true)
         .open(&stamp)
         .and_then(|f| filetime::set_file_mtime(&stamp, filetime::FileTime::now()).map(|_| f));
@@ -85,8 +86,7 @@ pub fn run(profile_dir: &Path) -> anyhow::Result<u8> {
     }
     let settings = Settings::load();
     let age_days = settings.store_max_age_days;
-    let max_age =
-        (age_days > 0.0).then(|| Duration::from_secs_f64(age_days * 86_400.0));
+    let max_age = (age_days > 0.0).then(|| Duration::from_secs_f64(age_days * 86_400.0));
     // Lazy app-patch generations and images accumulate the same way cargo
     // units do; the build-time collector only runs when a build publishes,
     // so the sweep covers the stale tail. It does not need cargo's lock:
@@ -110,7 +110,11 @@ pub fn run(profile_dir: &Path) -> anyhow::Result<u8> {
     );
     if cow_copy::supports_clone(profile_dir) {
         let dedup = target_dedup::dedup(&[profile_dir.to_path_buf()], false)?;
-        info!(bytes = dedup.bytes_freed, replaced = dedup.replaced, "dedup done");
+        info!(
+            bytes = dedup.bytes_freed,
+            replaced = dedup.replaced,
+            "dedup done"
+        );
     }
     touch(profile_dir);
     Ok(0)
@@ -149,12 +153,13 @@ pub fn maybe_spawn(profile_dir: &Path) {
         return;
     }
     // If another `__sweep-target` is already waiting/running, skip spawning.
-    let Ok(Some(probe)) = key_lock::try_lock(&sweep_lock_path(profile_dir), Mode::Exclusive)
-    else {
+    let Ok(Some(probe)) = key_lock::try_lock(&sweep_lock_path(profile_dir), Mode::Exclusive) else {
         return;
     };
     drop(probe);
-    let Ok(exe) = std::env::current_exe() else { return };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("__sweep-target")
         .arg(profile_dir)
@@ -208,15 +213,21 @@ fn sweep_lazy_cache(profile_dir: &Path) -> anyhow::Result<()> {
     for entry in std::fs::read_dir(&deps)?.flatten() {
         let name = entry.file_name();
         let Some(text) = name.to_str() else { continue };
-        let Some((pid, nonce)) = text.split_once('-') else { continue };
+        let Some((pid, nonce)) = text.split_once('-') else {
+            continue;
+        };
         if pid.parse::<u32>().is_err()
             || nonce.is_empty()
-            || !nonce.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || !nonce
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             || !entry.file_type().is_ok_and(|t| t.is_dir())
         {
             continue;
         }
-        let Ok(nonce) = u128::from_str_radix(nonce, 16) else { continue };
+        let Ok(nonce) = u128::from_str_radix(nonce, 16) else {
+            continue;
+        };
         let lease = std::fs::read(entry.path().join("patch-lease")).ok();
         gens.push((nonce, entry.path(), lease.clone()));
         if let Some(owner) = &lease {

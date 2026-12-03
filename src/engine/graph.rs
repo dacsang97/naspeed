@@ -32,8 +32,8 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 
-use crate::project::workspace_graph::{NormalizedGraph, NormalizedNode, WorkspaceGraph};
 pub use crate::project::workspace_graph::Language;
+use crate::project::workspace_graph::{NormalizedGraph, NormalizedNode, WorkspaceGraph};
 
 use super::digest_memo::{DigestMemo, FileProbe};
 
@@ -273,10 +273,7 @@ impl EngineGraph {
                         embeds.insert(node.name.clone(), set);
                     }
                     Err(err) => {
-                        tracing::warn!(
-                            "engine: bad embed patterns on {}: {err:#}",
-                            node.name
-                        );
+                        tracing::warn!("engine: bad embed patterns on {}: {err:#}", node.name);
                     }
                 }
             }
@@ -286,7 +283,7 @@ impl EngineGraph {
             .values()
             .map(|n| (n.dir.clone(), n.name.clone()))
             .collect();
-        by_dir.sort_by(|a, b| b.0.components().count().cmp(&a.0.components().count()));
+        by_dir.sort_by_key(|a| std::cmp::Reverse(a.0.components().count()));
         EngineGraph {
             root: graph.root.clone(),
             store_root: canonicalize_lenient(store_root),
@@ -327,17 +324,37 @@ impl EngineGraph {
         self.nodes.len()
     }
 
-    fn node_actions(out: &mut BTreeSet<ActionId>, node: &NormalizedNode, compile: bool, test: bool) {
+    fn node_actions(
+        out: &mut BTreeSet<ActionId>,
+        node: &NormalizedNode,
+        compile: bool,
+        test: bool,
+    ) {
         if compile {
-            out.insert(ActionId { kind: ActionKind::Package, name: node.name.clone() });
-            out.insert(ActionId { kind: ActionKind::Compile, name: node.name.clone() });
+            out.insert(ActionId {
+                kind: ActionKind::Package,
+                name: node.name.clone(),
+            });
+            out.insert(ActionId {
+                kind: ActionKind::Compile,
+                name: node.name.clone(),
+            });
             for bin in &node.bins {
-                out.insert(ActionId { kind: ActionKind::Link, name: bin.clone() });
-                out.insert(ActionId { kind: ActionKind::Binary, name: bin.clone() });
+                out.insert(ActionId {
+                    kind: ActionKind::Link,
+                    name: bin.clone(),
+                });
+                out.insert(ActionId {
+                    kind: ActionKind::Binary,
+                    name: bin.clone(),
+                });
             }
         }
         if test {
-            out.insert(ActionId { kind: ActionKind::Test, name: node.name.clone() });
+            out.insert(ActionId {
+                kind: ActionKind::Test,
+                name: node.name.clone(),
+            });
         }
     }
 
@@ -373,10 +390,13 @@ impl EngineGraph {
         if !path.starts_with(&self.root) {
             return true;
         }
-        self.graph.ignored_dirs.iter().any(|dir| path.starts_with(dir))
-            || path.components().any(|c| {
-                matches!(c, Component::Normal(n) if n == ".git" || n == "node_modules")
-            })
+        self.graph
+            .ignored_dirs
+            .iter()
+            .any(|dir| path.starts_with(dir))
+            || path
+                .components()
+                .any(|c| matches!(c, Component::Normal(n) if n == ".git" || n == "node_modules"))
     }
 
     /// Unlisted compile side inputs (Go): embed globs and cgo sources.
@@ -454,7 +474,11 @@ impl EngineGraph {
     /// paths (watcher batches, journal entries, or an explicit rescan).
     pub fn plan(&self, changes: &[PathBuf], memo: &mut DigestMemo) -> Plan {
         if self.manifests_changed(memo) {
-            return Plan { reload: true, actions: self.all_actions(), ignored: 0 };
+            return Plan {
+                reload: true,
+                actions: self.all_actions(),
+                ignored: 0,
+            };
         }
         let mut compile_seeds = BTreeSet::new();
         let mut test_seeds = BTreeSet::new();
@@ -500,7 +524,11 @@ impl EngineGraph {
                 Self::node_actions(&mut actions, node, false, true);
             }
         }
-        Plan { reload: false, actions, ignored }
+        Plan {
+            reload: false,
+            actions,
+            ignored,
+        }
     }
 
     /// `seeds` plus every node that transitively depends on them,

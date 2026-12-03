@@ -73,7 +73,14 @@ fn read_lines<R: BufRead>(
     }
 }
 
-fn emit(bus: &LogBus, source: &LogSource, stream: Stream, bytes: &mut Vec<u8>, truncated: bool, tap: &dyn Fn(&str)) {
+fn emit(
+    bus: &LogBus,
+    source: &LogSource,
+    stream: Stream,
+    bytes: &mut Vec<u8>,
+    truncated: bool,
+    tap: &dyn Fn(&str),
+) {
     if bytes.last() == Some(&b'\r') {
         bytes.pop();
     }

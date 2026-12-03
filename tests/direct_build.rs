@@ -442,7 +442,10 @@ fn zero_cargo_test_cached_replay_and_edit_rebuild() {
         &["test", "--offline", "-p", "zb-app"],
         Some(FAKE_CARGO),
     );
-    assert!(!failed.status.success(), "expected test failure after value -> 99");
+    assert!(
+        !failed.status.success(),
+        "expected test failure after value -> 99"
+    );
     let fail_out = String::from_utf8_lossy(&failed.stdout);
     assert!(
         fail_out.contains("test tests::app_works ... FAILED"),
@@ -477,14 +480,30 @@ fn zero_cargo_test_cached_replay_and_edit_rebuild() {
         &ns,
         &store,
         &ws,
-        &["test", "--offline", "--lib", "-p", "zb-mid", "--", "--nocapture"],
+        &[
+            "test",
+            "--offline",
+            "--lib",
+            "-p",
+            "zb-mid",
+            "--",
+            "--nocapture",
+        ],
         None,
     ));
     let mid_cached = assert_ok(run_ns(
         &ns,
         &store,
         &ws,
-        &["test", "--offline", "--lib", "-p", "zb-mid", "--", "--nocapture"],
+        &[
+            "test",
+            "--offline",
+            "--lib",
+            "-p",
+            "zb-mid",
+            "--",
+            "--nocapture",
+        ],
         Some(FAKE_CARGO),
     ));
     assert!(String::from_utf8_lossy(&mid_cached.stderr).contains("(cached)"));

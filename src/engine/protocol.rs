@@ -24,7 +24,7 @@
 //! `MAX_ACTIONS`); anything over the cap is a protocol error, not a read.
 
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::Path;
 
 /// Bump on any incompatible wire change; clients on a different version
 /// fall back to in-process planning.
@@ -59,18 +59,42 @@ pub struct ActionEntry {
 /// One full message body, tag byte included via `tag()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
-    Hello { version: u32 },
-    HelloReply { version: u32, flags: u32 },
-    Load { project_root: String, store_root: String },
-    LoadReply { language: String, node_count: u32 },
-    Changes { paths: Vec<String> },
+    Hello {
+        version: u32,
+    },
+    HelloReply {
+        version: u32,
+        flags: u32,
+    },
+    Load {
+        project_root: String,
+        store_root: String,
+    },
+    LoadReply {
+        language: String,
+        node_count: u32,
+    },
+    Changes {
+        paths: Vec<String>,
+    },
     Plan,
-    PlanReply { reload: bool, actions: Vec<ActionEntry>, ignored: u32 },
+    PlanReply {
+        reload: bool,
+        actions: Vec<ActionEntry>,
+        ignored: u32,
+    },
     Status,
-    StatusReply { language: String, nodes: u32, uptime_s: u32 },
+    StatusReply {
+        language: String,
+        nodes: u32,
+        uptime_s: u32,
+    },
     Shutdown,
     Bye,
-    Error { code: ErrorCode, message: String },
+    Error {
+        code: ErrorCode,
+        message: String,
+    },
 }
 
 impl Message {
@@ -109,11 +133,17 @@ pub fn encode_body(msg: &Message) -> Vec<u8> {
                 out.extend_from_slice(&flags.to_le_bytes());
             }
         }
-        Message::Load { project_root, store_root } => {
+        Message::Load {
+            project_root,
+            store_root,
+        } => {
             put_str(&mut out, project_root);
             put_str(&mut out, store_root);
         }
-        Message::LoadReply { language, node_count } => {
+        Message::LoadReply {
+            language,
+            node_count,
+        } => {
             put_str(&mut out, language);
             out.extend_from_slice(&node_count.to_le_bytes());
         }
@@ -124,7 +154,11 @@ pub fn encode_body(msg: &Message) -> Vec<u8> {
             }
         }
         Message::Plan | Message::Status | Message::Shutdown | Message::Bye => {}
-        Message::PlanReply { reload, actions, ignored } => {
+        Message::PlanReply {
+            reload,
+            actions,
+            ignored,
+        } => {
             out.push(u8::from(*reload));
             out.extend_from_slice(&(actions.len() as u32).to_le_bytes());
             for action in actions {
@@ -133,7 +167,11 @@ pub fn encode_body(msg: &Message) -> Vec<u8> {
             }
             out.extend_from_slice(&ignored.to_le_bytes());
         }
-        Message::StatusReply { language, nodes, uptime_s } => {
+        Message::StatusReply {
+            language,
+            nodes,
+            uptime_s,
+        } => {
             put_str(&mut out, language);
             out.extend_from_slice(&nodes.to_le_bytes());
             out.extend_from_slice(&uptime_s.to_le_bytes());
@@ -202,13 +240,21 @@ pub fn decode_body(body: &[u8]) -> io::Result<Message> {
     let mut cur = Cursor { body, at: 0 };
     let tag = cur.u8()?;
     let msg = match tag {
-        b'H' => Message::Hello { version: cur.u32()? },
-        b'h' => Message::HelloReply { version: cur.u32()?, flags: cur.u32()? },
+        b'H' => Message::Hello {
+            version: cur.u32()?,
+        },
+        b'h' => Message::HelloReply {
+            version: cur.u32()?,
+            flags: cur.u32()?,
+        },
         b'L' => Message::Load {
             project_root: cur.string()?,
             store_root: cur.string()?,
         },
-        b'l' => Message::LoadReply { language: cur.string()?, node_count: cur.u32()? },
+        b'l' => Message::LoadReply {
+            language: cur.string()?,
+            node_count: cur.u32()?,
+        },
         b'C' => {
             let count = cur.u32()? as usize;
             if count > MAX_PATHS {
@@ -238,7 +284,11 @@ pub fn decode_body(body: &[u8]) -> io::Result<Message> {
                 actions.push(ActionEntry { kind, name });
             }
             let ignored = cur.u32()?;
-            Message::PlanReply { reload, actions, ignored }
+            Message::PlanReply {
+                reload,
+                actions,
+                ignored,
+            }
         }
         b'S' => Message::Status,
         b's' => Message::StatusReply {
@@ -257,7 +307,10 @@ pub fn decode_body(body: &[u8]) -> io::Result<Message> {
                 5 => ErrorCode::LoadFailed,
                 _ => return Err(bad("unknown error code")),
             };
-            Message::Error { code, message: cur.string()? }
+            Message::Error {
+                code,
+                message: cur.string()?,
+            }
         }
         _ => return Err(bad("unknown message tag")),
     };
@@ -293,9 +346,8 @@ pub fn write_frame(w: &mut impl Write, msg: &Message) -> io::Result<()> {
 
 /// Paths a client may mention must live under the loaded project root or
 /// the store root; anything else is a protocol error, not a plan input.
-pub fn path_under_roots(path: &PathBuf, project_root: &PathBuf, store_root: &PathBuf) -> bool {
-    path.is_absolute()
-        && (path.starts_with(project_root) || path.starts_with(store_root))
+pub fn path_under_roots(path: &Path, project_root: &Path, store_root: &Path) -> bool {
+    path.is_absolute() && (path.starts_with(project_root) || path.starts_with(store_root))
 }
 
 #[cfg(test)]
@@ -309,7 +361,10 @@ mod tests {
         let vectors: Vec<(Message, &[u8])> = vec![
             (Message::Hello { version: 1 }, b"H\x01\x00\x00\x00"),
             (
-                Message::HelloReply { version: 1, flags: 0 },
+                Message::HelloReply {
+                    version: 1,
+                    flags: 0,
+                },
                 b"h\x01\x00\x00\x00\x00\x00\x00\x00",
             ),
             (
@@ -346,10 +401,7 @@ mod tests {
             assert_eq!(decode_body(body).unwrap(), msg, "decode {msg:?}");
             let frame = encode_frame(&msg);
             assert_eq!(&frame[..4], (body.len() as u32).to_le_bytes().as_slice());
-            assert_eq!(
-                read_frame(&mut io::Cursor::new(frame)).unwrap(),
-                Some(msg)
-            );
+            assert_eq!(read_frame(&mut io::Cursor::new(frame)).unwrap(), Some(msg));
         }
     }
 

@@ -16,12 +16,10 @@ use naspeed::config::CowMode;
 use naspeed::engine::action::{
     ActionInput, ActionSpec, ExpectedOutput, Platform, WORK_DIR_PLACEHOLDER,
 };
-use naspeed::engine::action_result::{
-    ActionResult, Provenance, Resources, ACTION_RESULT_VERSION,
-};
+use naspeed::engine::action_result::{ACTION_RESULT_VERSION, ActionResult, Provenance, Resources};
+use naspeed::store::Store;
 use naspeed::store::action_cache::{self, Lookup, Miss};
 use naspeed::store::tree;
-use naspeed::store::Store;
 
 fn store() -> (tempfile::TempDir, Store) {
     let dir = tempfile::tempdir().unwrap();
@@ -34,10 +32,7 @@ fn store() -> (tempfile::TempDir, Store) {
 /// absolute paths anywhere).
 fn spec() -> ActionSpec {
     let mut env = BTreeMap::new();
-    env.insert(
-        "CFLAGS".to_owned(),
-        ActionSpec::env_value_hash("-O2 -fPIC"),
-    );
+    env.insert("CFLAGS".to_owned(), ActionSpec::env_value_hash("-O2 -fPIC"));
     env.insert(
         "TARGET".to_owned(),
         ActionSpec::env_value_hash("aarch64-apple-darwin"),
@@ -169,10 +164,7 @@ fn corrupt_object_is_typed_miss_and_record_removed() {
         action_cache::lookup(&s, &key),
         Lookup::Miss(Miss::BadObject)
     );
-    assert!(
-        !s.action_path(&key).exists(),
-        "corrupt record left visible"
-    );
+    assert!(!s.action_path(&key).exists(), "corrupt record left visible");
 }
 
 #[test]
@@ -186,7 +178,10 @@ fn missing_object_is_typed_miss() {
     // Remove the whole stream object.
     let obj = s.object_path(&result.stderr.as_ref().unwrap().digest);
     crate_remove(&obj);
-    assert_eq!(action_cache::lookup(&s, &key), Lookup::Miss(Miss::BadObject));
+    assert_eq!(
+        action_cache::lookup(&s, &key),
+        Lookup::Miss(Miss::BadObject)
+    );
     assert!(!s.action_path(&key).exists());
 }
 
@@ -303,7 +298,10 @@ fn malformed_record_is_safe_miss_and_removed() {
     let (_d, s) = store();
     let key = spec().key();
     s.write_file(&s.action_path(&key), b"{not json").unwrap();
-    assert_eq!(action_cache::lookup(&s, &key), Lookup::Miss(Miss::Malformed));
+    assert_eq!(
+        action_cache::lookup(&s, &key),
+        Lookup::Miss(Miss::Malformed)
+    );
     assert!(!s.action_path(&key).exists());
 }
 
@@ -315,7 +313,10 @@ fn failed_action_observable_but_never_hit() {
     let mut result = finished_result(&s, work.path(), &key, b"x");
     result.exit_status = 1;
     action_cache::store_result(&s, &key, &result).unwrap();
-    assert_eq!(action_cache::lookup(&s, &key), Lookup::Miss(Miss::Failed(1)));
+    assert_eq!(
+        action_cache::lookup(&s, &key),
+        Lookup::Miss(Miss::Failed(1))
+    );
     // Observable: record is still there (not quarantined).
     assert!(s.action_path(&key).exists());
 }
@@ -343,7 +344,14 @@ fn interrupted_commit_leaves_orphan_for_grace() {
 fn legacy_entries_untouched() {
     let (_d, s) = store();
     // Store::open creates the new namespaces but legacy dirs still exist.
-    for sub in ["entries", "manifests", "locks", "actions", "trees", "leases"] {
+    for sub in [
+        "entries",
+        "manifests",
+        "locks",
+        "actions",
+        "trees",
+        "leases",
+    ] {
         assert!(s.root.join(sub).is_dir(), "{sub} missing");
     }
 }
@@ -374,11 +382,7 @@ fn count_objects(s: &Store) -> usize {
                 rd.filter_map(|e| e.ok())
                     .map(|e| {
                         let p = e.path();
-                        if p.is_dir() {
-                            walk(&p)
-                        } else {
-                            1
-                        }
+                        if p.is_dir() { walk(&p) } else { 1 }
                     })
                     .sum()
             })

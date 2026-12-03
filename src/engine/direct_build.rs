@@ -1,7 +1,7 @@
 //! Zero-Cargo Native Build Driver for `ns build` and `ns run`.
 //!
 //! Eliminates `cargo` completely from the edit / rebuild / no-op loop by
-//! combining two Blaze-style tiers on top of naspeed's existing CoW CAS store:
+//! combining two incremental tiers on top of naspeed's existing CoW CAS store:
 //!
 //! - **Tier 0 (Request Certificate)**: validates workspace manifests, lockfile,
 //!   config, toolchain files, build-script `rerun-if-*` triggers, ambient env,
@@ -1178,8 +1178,8 @@ fn execute_direct_dag(
                     let env = inv.env.clone();
                     let tx_done = tx.clone();
                     let sink_clone = sink.clone();
-                    let on_rmeta: Option<crate::wrapper::RmetaCallback> =
-                        has_pipelined_dependent.then(|| {
+                    let on_rmeta: Option<crate::wrapper::RmetaCallback> = has_pipelined_dependent
+                        .then(|| {
                             let tx_meta = tx.clone();
                             Arc::new(move || {
                                 let _ = tx_meta.send(DagEvent::RmetaReady(idx));
@@ -1190,13 +1190,7 @@ fn execute_direct_dag(
                     in_flight += 1;
                     scope.spawn(move || {
                         let code = crate::wrapper::run_recorded_pipelined(
-                            settings,
-                            &program,
-                            &os_args,
-                            &cwd,
-                            &env,
-                            sink_clone,
-                            on_rmeta,
+                            settings, &program, &os_args, &cwd, &env, sink_clone, on_rmeta,
                         );
                         let _ = tx_done.send(DagEvent::Finished(UnitRunSnapshot {
                             idx,
@@ -1731,8 +1725,8 @@ fn compile_plan(
         }
     }
     let mut external_dep_paths: BTreeSet<PathBuf> = BTreeSet::new();
-    for idx in 0..units.len() {
-        let externs = units[idx]
+    for (idx, unit) in units.iter_mut().enumerate() {
+        let externs = unit
             .invocation
             .as_ref()
             .map(|i| i.extern_paths.clone())
@@ -1747,7 +1741,7 @@ fn compile_plan(
                 external_dep_paths.insert(ext);
             }
         }
-        units[idx].deps = upstream.into_iter().collect();
+        unit.deps = upstream.into_iter().collect();
     }
     for idx in 0..units.len() {
         let deps = units[idx].deps.clone();
@@ -2143,7 +2137,10 @@ fn dev_plan_path(
         h.update(drv.to_string_lossy().as_bytes());
     }
     let key = h.finalize().to_hex()[..32].to_owned();
-    let plan_path = ws.target_dir.join(".naspeed-plan").join(format!("dev-{key}.json"));
+    let plan_path = ws
+        .target_dir
+        .join(".naspeed-plan")
+        .join(format!("dev-{key}.json"));
     Some((ws, plan_path))
 }
 
@@ -2277,8 +2274,12 @@ pub(crate) fn try_dev_build(
                 "direct_build(dev): tier1 direct DAG rebuild (0 cargo)"
             );
             let sink = Arc::new(DiagnosticSink::default());
-            match execute_direct_dag(&mut plan, &dirty_indices, &settings, Some(Arc::clone(&sink)))
-            {
+            match execute_direct_dag(
+                &mut plan,
+                &dirty_indices,
+                &settings,
+                Some(Arc::clone(&sink)),
+            ) {
                 Ok(code) => {
                     let lines = sink.lines.lock().unwrap().clone();
                     let errors = sink.errors.lock().unwrap().clone();
@@ -2365,10 +2366,8 @@ fn is_supported_test_cargo_args(cargo_part: &[OsString]) -> bool {
         let Some(s) = arg.to_str() else {
             return false;
         };
-        if matches!(s, "--doc" | "--fail-fast" | "--no-fail-fast") {
-            if s == "--doc" {
-                return false;
-            }
+        if s == "--doc" {
+            return false;
         }
     }
     true
@@ -2619,7 +2618,8 @@ pub(crate) fn finish_test_recording(
         let tmp = rec
             .test_plan_dst
             .with_file_name(format!(".tp-tmp-{}-{seq}", std::process::id()));
-        if std::fs::write(&tmp, bytes).is_err() || std::fs::rename(&tmp, &rec.test_plan_dst).is_err()
+        if std::fs::write(&tmp, bytes).is_err()
+            || std::fs::rename(&tmp, &rec.test_plan_dst).is_err()
         {
             let _ = std::fs::remove_file(&tmp);
             return;
@@ -2758,7 +2758,7 @@ pub(crate) fn finish_test_recording(
     // Track unrecorded fresh workspace test binaries or workspace libs for Tier 0 soundness.
     for path in unrecorded_bins
         .into_iter()
-        .chain(unrecorded_workspace_rlibs.into_iter())
+        .chain(unrecorded_workspace_rlibs)
     {
         let dep_info_path = derive_dep_info_from_filenames(std::slice::from_ref(&path));
         let (dep_files, env_deps) = read_dep_info_stamps(dep_info_path.as_deref(), &root, None);
@@ -2798,8 +2798,8 @@ pub(crate) fn finish_test_recording(
             output_owner.insert(normalize_path(&o.path), idx);
         }
     }
-    for idx in 0..units.len() {
-        let externs = units[idx]
+    for (idx, unit) in units.iter_mut().enumerate() {
+        let externs = unit
             .invocation
             .as_ref()
             .map(|i| i.extern_paths.clone())
@@ -2812,7 +2812,7 @@ pub(crate) fn finish_test_recording(
                 upstream.insert(owner);
             }
         }
-        units[idx].deps = upstream.into_iter().collect();
+        unit.deps = upstream.into_iter().collect();
     }
     for idx in 0..units.len() {
         let deps = units[idx].deps.clone();

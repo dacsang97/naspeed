@@ -336,7 +336,7 @@ pub fn run(args: Vec<OsString>) -> Result<u8> {
         match NsCli::parse_from(args).command {
             NsCommand::Build(a) => return forward_cargo("build", a, separator),
             NsCommand::Run(a) => return forward_cargo("run", a, separator),
-            NsCommand::Patch(a) => return commands::fast_patch::run(&a).map_err(Into::into),
+            NsCommand::Patch(a) => return commands::fast_patch::run(&a),
             NsCommand::Shared(command) => command,
         }
     } else {

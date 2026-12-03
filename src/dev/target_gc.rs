@@ -15,8 +15,8 @@ use super::log_bus::LogBus;
 use super::process_supervisor::shutdown_requested;
 use super::status_line;
 use crate::gc::{cargo_build_lock, target_dedup, target_sweep};
-use crate::store::physical_usage::human;
 use crate::store::cow_copy;
+use crate::store::physical_usage::human;
 use crate::target_layout;
 
 /// First sweep once the initial check and build have settled.

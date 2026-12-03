@@ -1,8 +1,9 @@
-//! `ns dev`: build and restart affected applications in Cargo or Go projects.
+//! `ns dev`: supervise build-graph applications and external commands.
 //!
-//! A failed build never stops a running app. Changes received during a cycle
-//! are replayed, and every app, build and test process is stopped as a whole
-//! group on shutdown.
+//! Build-graph applications rebuild and restart when affected. External
+//! commands own their source reload behavior. A failed build never stops a
+//! running app, changes received during a cycle are replayed, and every app,
+//! build and test process is stopped as a whole group on shutdown.
 
 mod affected_bins;
 mod affected_tests;
@@ -45,10 +46,10 @@ use self::toolchain::DevToolchain;
 
 #[derive(Debug, Args)]
 pub struct DevArgs {
-    /// Binary to run; repeat to select multiple project binaries.
+    /// Application to run; repeat to select multiple configured applications.
     #[arg(long, action = clap::ArgAction::Append)]
     pub bin: Vec<String>,
-    /// Select every binary in the project.
+    /// Select every build-graph and external application in the project.
     #[arg(long)]
     pub all: bool,
     /// Disable the interactive terminal interface.
@@ -57,7 +58,8 @@ pub struct DevArgs {
     /// Run tests of changed packages and their dependents after each clean build.
     #[arg(long)]
     pub test: bool,
-    /// Arguments passed to the only selected binary (after `--`); replace `[dev].args`.
+    /// Arguments for the only selected build-graph binary; external commands
+    /// use their configured argv.
     #[arg(last = true)]
     pub args: Vec<String>,
 }

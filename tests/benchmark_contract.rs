@@ -1,7 +1,7 @@
 //! Contract tests for the frozen BenchmarkRun JSON schema (schema_version "1")
 //! and for the ns_project fixture edit markers used by benchmark workloads.
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 
 const METRIC_KEYS: [&str; 10] = [
@@ -110,14 +110,16 @@ fn validate_run(run: &Value) -> Result<(), String> {
                 .as_object()
                 .ok_or_else(|| format!("{where_}: metric {key} is neither number nor object"))?;
             if marker.get("status") != Some(&json!("unsupported")) {
-                return Err(format!("{where_}: metric {key} object is not an unsupported marker"));
+                return Err(format!(
+                    "{where_}: metric {key} object is not an unsupported marker"
+                ));
             }
             match marker.get("reason").and_then(Value::as_str) {
                 Some(r) if !r.is_empty() => {}
                 _ => {
                     return Err(format!(
                         "{where_}: metric {key} unsupported marker has empty/missing reason"
-                    ))
+                    ));
                 }
             }
         }
@@ -286,10 +288,8 @@ fn fixture_core_marker_present() {
 
 #[test]
 fn fixture_hello_server_depends_on_greeter_by_path() {
-    let toml_src = std::fs::read_to_string(
-        fixture_root().join("apps/hello-server/Cargo.toml"),
-    )
-    .expect("read hello-server Cargo.toml");
+    let toml_src = std::fs::read_to_string(fixture_root().join("apps/hello-server/Cargo.toml"))
+        .expect("read hello-server Cargo.toml");
     assert!(toml_src.contains("greeter"));
     assert!(toml_src.contains("path"));
     assert!(toml_src.contains("crates/greeter"));

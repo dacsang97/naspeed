@@ -10,7 +10,7 @@ use super::affected_bins::affected_bins;
 use super::affected_tests::{self, TestRun};
 use super::cargo_runner::{CargoOutcome, message_format, run_cargo};
 use super::dev_loop::DevLoop;
-use super::dev_settings::is_rust_input;
+use super::dev_settings::{AppSettings, is_rust_input};
 use super::go_dev::GoInputKind;
 use super::log_bus::{AppState, LogBus};
 use super::process_supervisor::shutdown_requested;
@@ -37,6 +37,18 @@ impl DevLoop {
         pending: &mut BTreeSet<PathBuf>,
     ) -> Result<()> {
         let started = Instant::now();
+        if initial {
+            let external = self
+                .apps
+                .iter()
+                .filter(|(_, slot)| slot.settings.is_external())
+                .map(|(name, _)| name.clone())
+                .collect();
+            self.restart(&external, started)?;
+        }
+        if self.settings.apps.iter().all(AppSettings::is_external) {
+            return Ok(());
+        }
         let rust: BTreeSet<PathBuf> = changes
             .iter()
             .filter(|path| is_rust_input(path))
@@ -72,7 +84,11 @@ impl DevLoop {
             status_line::warn(&self.bus, format!("cargo graph reload skipped: {err:#}"));
         }
         let mut affected: BTreeSet<String> = if initial {
-            self.apps.keys().cloned().collect()
+            self.apps
+                .iter()
+                .filter(|(_, slot)| !slot.settings.is_external())
+                .map(|(bin, _)| bin.clone())
+                .collect()
         } else {
             let graph = self.toolchain.cargo_graph().expect("cargo graph");
             affected_bins(graph, &self.settings.apps, &rust, &other)
@@ -80,7 +96,11 @@ impl DevLoop {
         affected.extend(
             self.apps
                 .iter()
-                .filter(|(_, slot)| slot.binary.is_none())
+                // Never-built apps start here; crashed apps (`pid() == None`)
+                // come back on the next successful build too.
+                .filter(|(_, slot)| {
+                    !slot.settings.is_external() && (slot.binary.is_none() || slot.pid().is_none())
+                })
                 .map(|(bin, _)| bin.clone()),
         );
         if !initial && affected.is_empty() {
@@ -208,6 +228,18 @@ impl DevLoop {
         pending: &mut BTreeSet<PathBuf>,
     ) -> Result<()> {
         let started = Instant::now();
+        if initial {
+            let external = self
+                .apps
+                .iter()
+                .filter(|(_, slot)| slot.settings.is_external())
+                .map(|(name, _)| name.clone())
+                .collect();
+            self.restart(&external, started)?;
+        }
+        if self.settings.apps.iter().all(AppSettings::is_external) {
+            return Ok(());
+        }
         let before_reload = self.classify_go_changes(&changes);
         let mut kinds = before_reload.clone();
         if !kinds.sources.is_empty() || !kinds.tests.is_empty() || !kinds.manifests.is_empty() {
@@ -266,7 +298,11 @@ impl DevLoop {
         affected.extend(
             self.apps
                 .iter()
-                .filter(|(_, slot)| slot.binary.is_none())
+                // Never-built apps start here; crashed apps come back on the
+                // next successful build too.
+                .filter(|(_, slot)| {
+                    !slot.settings.is_external() && (slot.binary.is_none() || slot.pid().is_none())
+                })
                 .map(|(bin, _)| bin.clone()),
         );
         if affected.is_empty() {
@@ -281,7 +317,10 @@ impl DevLoop {
             .apps
             .iter()
             .filter(|app| affected.contains(&app.bin))
-            .map(|app| (app.bin.clone(), app.owner.clone()))
+            .filter_map(|app| {
+                app.owner()
+                    .map(|owner| (app.bin.clone(), owner.to_string()))
+            })
             .collect::<Vec<_>>();
         status_line::info(
             &self.bus,
@@ -353,7 +392,12 @@ impl DevLoop {
 
     fn affected_go_apps(&self, changes: &GoChanges, initial: bool) -> BTreeSet<String> {
         if initial || !changes.manifests.is_empty() {
-            return self.apps.keys().cloned().collect();
+            return self
+                .apps
+                .iter()
+                .filter(|(_, slot)| !slot.settings.is_external())
+                .map(|(name, _)| name.clone())
+                .collect();
         }
         let graph = self.toolchain.go_graph().expect("Go graph");
         let owners = changes
@@ -365,14 +409,20 @@ impl DevLoop {
             .settings
             .apps
             .iter()
-            .filter(|app| dependents.contains(&app.owner))
+            .filter(|app| app.owner().is_some_and(|owner| dependents.contains(owner)))
             .map(|app| app.bin.clone())
             .collect::<BTreeSet<_>>();
         for change in &changes.other {
+            let configured_env = self.settings.apps.iter().any(|app| {
+                app.env_file.as_ref().is_some_and(|env_file| {
+                    env_file == change || self.settings.root.join(env_file) == *change
+                })
+            });
             let env_apps = self
                 .settings
                 .apps
                 .iter()
+                .filter(|app| !app.is_external())
                 .filter(|app| {
                     app.env_file.as_ref().is_some_and(|env_file| {
                         env_file == change || self.settings.root.join(env_file) == *change
@@ -380,8 +430,13 @@ impl DevLoop {
                 })
                 .map(|app| app.bin.clone())
                 .collect::<BTreeSet<_>>();
-            if env_apps.is_empty() {
-                affected.extend(self.apps.keys().cloned());
+            if env_apps.is_empty() && !configured_env {
+                affected.extend(
+                    self.apps
+                        .iter()
+                        .filter(|(_, slot)| !slot.settings.is_external())
+                        .map(|(name, _)| name.clone()),
+                );
             } else {
                 affected.extend(env_apps);
             }
@@ -427,6 +482,9 @@ impl DevLoop {
         let Some(app) = self.settings.apps.iter().find(|app| app.live.is_some()) else {
             return false;
         };
+        let Some(owner) = app.owner() else {
+            return false;
+        };
         // Only patch live when the app process is actually running (if it
         // crashed, we must fall through to build + restart).
         if self.apps.get(&app.bin).and_then(|s| s.pid()).is_none() {
@@ -435,7 +493,7 @@ impl DevLoop {
         let graph = self.toolchain.cargo_graph().expect("cargo graph");
         if rust.iter().any(|path| {
             path.extension().and_then(|e| e.to_str()) != Some("rs")
-                || graph.member_for_path(path).map(|m| m.name.as_str()) != Some(app.owner.as_str())
+                || graph.member_for_path(path).map(|m| m.name.as_str()) != Some(owner)
         }) {
             return false;
         }
@@ -460,8 +518,10 @@ impl DevLoop {
         let mut owners: BTreeSet<&str> = BTreeSet::new();
         let mut bins: Vec<&str> = Vec::new();
         for app in &self.settings.apps {
-            if affected.contains(&app.bin) {
-                owners.insert(app.owner.as_str());
+            if affected.contains(&app.bin)
+                && let Some(owner) = app.owner()
+            {
+                owners.insert(owner);
                 bins.push(app.bin.as_str());
             }
         }
@@ -478,7 +538,12 @@ impl DevLoop {
         // Only `cargo build` publishes app patches; other cargo runs keep
         // patch mode off.
         let live = (args.first().map(String::as_str) == Some("build"))
-            .then(|| self.settings.apps.iter().find_map(|app| app.live.as_deref()))
+            .then(|| {
+                self.settings
+                    .apps
+                    .iter()
+                    .find_map(|app| app.live.as_deref())
+            })
             .flatten();
         run_cargo(&self.settings.root, args, &self.bus, live, || {
             let _ = self.watcher.drain(pending);
@@ -494,6 +559,9 @@ impl DevLoop {
             .target_dir
             .clone();
         for (bin, slot) in &mut self.apps {
+            if slot.settings.is_external() {
+                continue;
+            }
             let built = outcome
                 .executables
                 .iter()

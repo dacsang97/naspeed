@@ -189,7 +189,9 @@ impl Contents for FsContents<'_> {
             if let Some(ph) = self.placeholders {
                 key_h.update(ph.encode(&path.to_string_lossy()).as_bytes());
             }
-            let memo_file = memo_dir.join("dirs").join(key_h.finalize().to_hex().as_str());
+            let memo_file = memo_dir
+                .join("dirs")
+                .join(key_h.finalize().to_hex().as_str());
             if let Ok(text) = std::fs::read_to_string(&memo_file)
                 && let Some((stamp, hash)) = text.split_once(' ')
                 && stamp == sig
@@ -614,18 +616,21 @@ pub fn tier2_traced(
 fn uses_lto(inv: &RustcInvocation) -> bool {
     inv.tokens.iter().any(|t| {
         t.flag == "-C"
-            && t.value.as_deref().and_then(|v| v.to_str()).is_some_and(|v| {
-                if v == "lto" || v == "linker-plugin-lto" {
-                    return true;
-                }
-                if let Some(val) = v.strip_prefix("lto=") {
-                    return !matches!(val, "off" | "no" | "n" | "false");
-                }
-                if let Some(val) = v.strip_prefix("linker-plugin-lto=") {
-                    return !matches!(val, "off" | "no" | "n" | "false");
-                }
-                false
-            })
+            && t.value
+                .as_deref()
+                .and_then(|v| v.to_str())
+                .is_some_and(|v| {
+                    if v == "lto" || v == "linker-plugin-lto" {
+                        return true;
+                    }
+                    if let Some(val) = v.strip_prefix("lto=") {
+                        return !matches!(val, "off" | "no" | "n" | "false");
+                    }
+                    if let Some(val) = v.strip_prefix("linker-plugin-lto=") {
+                        return !matches!(val, "off" | "no" | "n" | "false");
+                    }
+                    false
+                })
     })
 }
 

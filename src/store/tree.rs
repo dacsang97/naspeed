@@ -7,12 +7,12 @@
 //! `..`, `.`, alternate separators, non-portable characters, symlink
 //! escape, and case-collision ambiguity are all rejected up front.
 
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
-use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
 
 use super::Store;
 
@@ -141,9 +141,7 @@ pub fn validate_paths(paths: &[&str]) -> std::result::Result<(), PathError> {
                 .iter()
                 .find(|n| n.to_lowercase() == folded && **n != name)
             {
-                return Err(PathError::CaseCollision(format!(
-                    "{existing} vs {name}"
-                )));
+                return Err(PathError::CaseCollision(format!("{existing} vs {name}")));
             }
             names.insert((*name).to_owned());
         }
@@ -191,11 +189,7 @@ fn symlink_stays_inside(root: &Path, link: &Path) -> io::Result<bool> {
     if target.is_absolute() {
         return Ok(false);
     }
-    let resolved = link
-        .parent()
-        .unwrap_or(root)
-        .join(&target)
-        .canonicalize()?;
+    let resolved = link.parent().unwrap_or(root).join(&target).canonicalize()?;
     let root = root.canonicalize()?;
     Ok(resolved.starts_with(&root))
 }
@@ -314,11 +308,11 @@ pub fn read_verified(store: &Store, digest: &str) -> Option<Tree> {
         std::thread::scope(|s| {
             let handles: Vec<_> = files
                 .iter()
-                .map(|e| s.spawn(move || super::action_cache::verify_object(store, &e.digest, e.size)))
+                .map(|e| {
+                    s.spawn(move || super::action_cache::verify_object(store, &e.digest, e.size))
+                })
                 .collect();
-            handles
-                .into_iter()
-                .all(|h| h.join().unwrap_or(false))
+            handles.into_iter().all(|h| h.join().unwrap_or(false))
         })
     } else {
         files
@@ -331,7 +325,6 @@ pub fn read_verified(store: &Store, digest: &str) -> Option<Tree> {
     Some(tree)
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,18 +332,7 @@ mod tests {
     #[test]
     fn rejects_unsafe_paths() {
         for bad in [
-            "",
-            "/abs",
-            "/",
-            "a/../b",
-            "..",
-            "a/./b",
-            "a\\b",
-            "a//b",
-            "a/",
-            "C:/x",
-            "a:b",
-            "a\0b",
+            "", "/abs", "/", "a/../b", "..", "a/./b", "a\\b", "a//b", "a/", "C:/x", "a:b", "a\0b",
         ] {
             assert!(validate_path(bad).is_err(), "{bad:?} accepted");
         }

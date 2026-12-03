@@ -14,23 +14,30 @@ pub fn affected_bins(
     rust_changes: &BTreeSet<PathBuf>,
     other_changes: &BTreeSet<PathBuf>,
 ) -> BTreeSet<String> {
+    let built = || apps.iter().filter(|app| !app.is_external());
     let mut affected: BTreeSet<String> = match changed_scope(graph, rust_changes) {
-        Scope::Workspace => apps.iter().map(|app| app.bin.clone()).collect(),
+        Scope::Workspace => built().map(|app| app.bin.clone()).collect(),
         Scope::Packages(names) => {
             let dependent_owners = graph.with_dependents(names.iter().map(String::as_str));
-            apps.iter()
-                .filter(|app| dependent_owners.contains(&app.owner))
+            built()
+                .filter(|app| {
+                    app.owner()
+                        .is_some_and(|owner| dependent_owners.contains(owner))
+                })
                 .map(|app| app.bin.clone())
                 .collect()
         }
     };
     for change in other_changes {
-        let matching: Vec<&AppSettings> = apps
-            .iter()
+        let configured_env = apps.iter().any(|app| app.env_file.as_ref() == Some(change));
+        let matching: Vec<&AppSettings> = built()
             .filter(|app| app.env_file.as_ref() == Some(change))
             .collect();
         if matching.is_empty() {
-            return apps.iter().map(|app| app.bin.clone()).collect();
+            if configured_env {
+                continue;
+            }
+            return built().map(|app| app.bin.clone()).collect();
         }
         affected.extend(matching.into_iter().map(|app| app.bin.clone()));
     }
@@ -41,7 +48,7 @@ pub fn affected_bins(
 mod tests {
     use super::*;
     use crate::dev::DevArgs;
-    use crate::dev::dev_settings::Settings;
+    use crate::dev::dev_settings::{AppSettings, AppTarget, Settings};
     use crate::project::Project;
     use std::path::Path;
 
@@ -130,6 +137,40 @@ mod tests {
                 &paths(&settings.root, &["api.env"]),
             ),
             ["api".to_string()].into()
+        );
+    }
+
+    #[test]
+    fn source_changes_never_select_external_applications() {
+        let (project, mut settings) = settings();
+        settings.apps.push(AppSettings {
+            bin: "runner".into(),
+            target: AppTarget::External {
+                argv: vec!["tool".into()],
+                cwd: settings.root.clone(),
+            },
+            env_file: Some(settings.root.join("runner.env")),
+            ports: Vec::new(),
+            live: None,
+        });
+
+        assert_eq!(
+            affected_bins(
+                &project.graph,
+                &settings.apps,
+                &paths(&settings.root, &["Cargo.lock"]),
+                &BTreeSet::new(),
+            ),
+            ["api".to_string(), "worker".to_string()].into()
+        );
+        assert!(
+            affected_bins(
+                &project.graph,
+                &settings.apps,
+                &BTreeSet::new(),
+                &paths(&settings.root, &["runner.env"]),
+            )
+            .is_empty()
         );
     }
 }

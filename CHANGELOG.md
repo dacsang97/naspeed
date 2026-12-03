@@ -34,7 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Two threads of one process could get the same store temp file on macOS (the clock repeats nanoseconds), so one could rename the other's bytes into place. Temp names now carry a counter.
 - Build-script runs that advertise a `rustc-link-search` dir they never create (boring-sys2's `out/build/crypto/`) are cached again. They were refused on every build, and every crate depending on them missed in each new checkout.
 - naspeed's test tracer dylib no longer embeds its absolute output path, so the `naspeed` crate hits across checkouts.
-- The incremental warm-up waits for the cargo build that triggered it to exit. Running alongside the build, it competed for slots and memory, and a nazz-core second checkout took about 20 s instead of 12 s. It now also logs when it starts (debug) and when it finishes (info).
+- The incremental warm-up waits for the cargo build that triggered it to exit. Running alongside the build, it competed for slots and memory, and a large workspace second checkout took about 20 s instead of 12 s. It now also logs when it starts (debug) and when it finishes (info).
 - A `link:` entry in a manifest from a peer or an imported archive is checked like a `file:` one: it must stay inside its placeholder root, or name a library or object file outside `/dev`, `/proc` and `/sys`. Link inputs are read only when they are regular files, without blocking on a FIFO and with a size cap, so a manifest can no longer hang a wrapper (`/dev/zero`, a FIFO) or make it hash, and stamp an xattr on, files outside the build.
 - Executables are cached only with a rustc that accepts `--print link-args=<file>` (Rust 1.74 and later). With an older one, every binary and test link failed; they now link as without naspeed.
 - A workspace library that holds a raw checkout path (`env!("CARGO_MANIFEST_DIR")`, `OUT_DIR`, or the checkout root written by a proc-macro) is keyed by that path, like an executable already was, so another checkout rebuilds it and every binary or test harness linking it instead of restoring one that reads the first checkout's files. The raw checkout root in a binary now counts as well. The scan streams outputs instead of reading a whole binary into memory.
@@ -61,6 +61,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Scan each package tree once per test-cache plan; `ns test --no-cache` skips Cargo metadata and cache accounting.
 - Keep dependency line tables rather than full dependency debug info in naspeed's dev and test builds. Naspeed's own debugger info and release settings are unchanged.
+
+## [0.14.0](https://github.com/dacsang97/naspeed/compare/v0.13.6...v0.14.0) - 2026-12-01
+
+### Added
+
+- *(dev)* supervise external commands ([#65](https://github.com/dacsang97/naspeed/pull/65))
+
+## [0.13.6](https://github.com/dacsang97/naspeed/compare/v0.13.5...v0.13.6) - 2026-11-30
+
+### Fixed
+
+- *(dev)* never block on output readers after app exit ([#63](https://github.com/dacsang97/naspeed/pull/63))
+
+## [0.13.5](https://github.com/dacsang97/naspeed/compare/v0.13.4...v0.13.5) - 2026-11-29
+
+### Added
+
+- *(dev)* auto-restart apps that exit nonzero ([#60](https://github.com/dacsang97/naspeed/pull/60))
+
+### Other
+
+- *(dev)* rustfmt crash-restart lines ([#62](https://github.com/dacsang97/naspeed/pull/62))
+
+## [0.13.4](https://github.com/dacsang97/naspeed/compare/v0.13.3...v0.13.4) - 2026-11-27
+
+### Fixed
+
+- *(dev)* stream plain dev logs to stdout ([#58](https://github.com/dacsang97/naspeed/pull/58))
 
 ## [0.13.3](https://github.com/dacsang97/naspeed/compare/v0.13.2...v0.13.3) - 2026-11-22
 

@@ -18,7 +18,9 @@ use std::process::Command;
 use std::time::Duration;
 
 use naspeed::config::CowMode;
-use naspeed::engine::action::{ActionInput, ActionSpec, ExpectedOutput, Platform, WORK_DIR_PLACEHOLDER};
+use naspeed::engine::action::{
+    ActionInput, ActionSpec, ExpectedOutput, Platform, WORK_DIR_PLACEHOLDER,
+};
 use naspeed::engine::action_result::{ActionResult, Provenance, Resources};
 use naspeed::engine::{output_view, staging};
 use naspeed::gc::store_lru;
@@ -35,7 +37,12 @@ fn spec() -> ActionSpec {
     ActionSpec {
         executable: "fakecc".into(),
         toolchain_digest: blake3::hash(b"fake-toolchain").to_hex().to_string(),
-        argv: vec!["fakecc".into(), "-o".into(), "bin/tool".into(), "src/tool.c".into()],
+        argv: vec![
+            "fakecc".into(),
+            "-o".into(),
+            "bin/tool".into(),
+            "src/tool.c".into(),
+        ],
         env: BTreeMap::new(),
         platform: Platform::current(),
         work_dir: WORK_DIR_PLACEHOLDER.into(),
@@ -45,8 +52,12 @@ fn spec() -> ActionSpec {
             size: 12,
         }],
         outputs: vec![
-            ExpectedOutput { path: "bin/tool".into() },
-            ExpectedOutput { path: "bin/tool.map".into() },
+            ExpectedOutput {
+                path: "bin/tool".into(),
+            },
+            ExpectedOutput {
+                path: "bin/tool.map".into(),
+            },
         ],
         cacheable: true,
     }
@@ -102,10 +113,8 @@ fn three_worktrees_share_one_canonical_artifact() {
     for i in 0..3 {
         let wt = wts.path().join(format!("w{i}"));
         std::fs::create_dir_all(&wt).unwrap();
-        let view = output_view::materialize(
-            &s, &tree, &result.output_tree, &key, "proj", &wt,
-        )
-        .unwrap();
+        let view =
+            output_view::materialize(&s, &tree, &result.output_tree, &key, "proj", &wt).unwrap();
         views.push(view);
     }
 
@@ -116,7 +125,11 @@ fn three_worktrees_share_one_canonical_artifact() {
     // Payload object exists exactly once.
     let obj_count = walk(&s.objects_dir())
         .iter()
-        .filter(|p| std::fs::metadata(p).map(|m| m.len() == payload().len() as u64).unwrap_or(false))
+        .filter(|p| {
+            std::fs::metadata(p)
+                .map(|m| m.len() == payload().len() as u64)
+                .unwrap_or(false)
+        })
         .count();
     assert_eq!(obj_count, 1, "one canonical artifact");
 
@@ -155,8 +168,7 @@ fn worktree_deletion_leaves_others_and_canonical_valid() {
         let wt = wts.path().join(format!("w{i}"));
         std::fs::create_dir_all(&wt).unwrap();
         views.push(
-            output_view::materialize(&s, &tree, &result.output_tree, &key, "proj", &wt)
-                .unwrap(),
+            output_view::materialize(&s, &tree, &result.output_tree, &key, "proj", &wt).unwrap(),
         );
     }
     let wt0 = wts.path().join("w0");
@@ -241,7 +253,12 @@ fn compiler_overwrite_goes_to_staging_only_cas_unchanged() {
         panic!("expected hit");
     };
     assert_eq!(
-        tree2.entries.iter().find(|e| e.path == "bin/tool").unwrap().digest,
+        tree2
+            .entries
+            .iter()
+            .find(|e| e.path == "bin/tool")
+            .unwrap()
+            .digest,
         digest_before
     );
     assert_eq!(std::fs::read(&obj_path).unwrap(), payload());
@@ -284,7 +301,11 @@ fn no_link_backend_resolves_canonical_paths_without_copy() {
     std::fs::write(ns.join("view.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
     let mut map = String::new();
     for f in &manifest.files {
-        map.push_str(&format!("{}\t{}\n", f.path, s.object_path(&f.object).display()));
+        map.push_str(&format!(
+            "{}\t{}\n",
+            f.path,
+            s.object_path(&f.object).display()
+        ));
     }
     std::fs::write(ns.join(output_view::PATHS_MAP), &map).unwrap();
 
@@ -299,14 +320,20 @@ fn no_link_backend_resolves_canonical_paths_without_copy() {
     let mut files = Vec::new();
     walk(&wt).iter().for_each(|p| files.push(p.clone()));
     for p in &files {
-        assert!(p.starts_with(&ns), "artifact copy materialized: {}", p.display());
+        assert!(
+            p.starts_with(&ns),
+            "artifact copy materialized: {}",
+            p.display()
+        );
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         assert_eq!(
             std::fs::metadata(&resolved).unwrap().ino(),
-            std::fs::metadata(s.object_path(&tree.entries[0].digest)).unwrap().ino()
+            std::fs::metadata(s.object_path(&tree.entries[0].digest))
+                .unwrap()
+                .ino()
         );
     }
     view.release().release();
@@ -314,7 +341,10 @@ fn no_link_backend_resolves_canonical_paths_without_copy() {
     let shared: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(ns.join("view.json")).unwrap()).unwrap();
     let text = shared.to_string();
-    assert!(!text.contains(_d.path().to_str().unwrap()), "absolute path in shared metadata");
+    assert!(
+        !text.contains(_d.path().to_str().unwrap()),
+        "absolute path in shared metadata"
+    );
 }
 
 #[test]
@@ -366,7 +396,10 @@ fn undeclared_output_rejected_native_preserved() {
     std::fs::write(st.dir().join("bin/tool.map"), b"map").unwrap();
     std::fs::write(st.dir().join("sneaky.tmp"), b"undeclared write").unwrap();
     match staging::finish(st, &spec, native()).unwrap() {
-        staging::Finish::Rejected { native: n, undeclared } => {
+        staging::Finish::Rejected {
+            native: n,
+            undeclared,
+        } => {
             assert_eq!(n.exit_status, 0);
             assert!(undeclared.contains(&"sneaky.tmp".into()));
         }
@@ -390,8 +423,7 @@ fn status_reports_logical_canonical_view_physical_split() {
     let wtd = tempfile::tempdir().unwrap();
     let wt = wtd.path().join("wt");
     std::fs::create_dir_all(&wt).unwrap();
-    let view = output_view::materialize(&s, &tree, &result.output_tree, &key, "proj", &wt)
-        .unwrap();
+    let view = output_view::materialize(&s, &tree, &result.output_tree, &key, "proj", &wt).unwrap();
 
     let su = physical_usage::store_usage(&s.root);
     let vu = output_view::usage(&s);
@@ -413,9 +445,19 @@ fn status_reports_logical_canonical_view_physical_split() {
         .arg("status")
         .output()
         .unwrap();
-    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(out.status.success(), "status failed: {text}");
-    for needle in ["logical=", "canonical=", "physical=", "view_bytes=", "staging="] {
+    for needle in [
+        "logical=",
+        "canonical=",
+        "physical=",
+        "view_bytes=",
+        "staging=",
+    ] {
         assert!(text.contains(needle), "missing {needle} in status:\n{text}");
     }
     view.release().release();

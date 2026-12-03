@@ -47,8 +47,14 @@ impl DiagnosticSink {
             match val.get("$message_type").and_then(|v| v.as_str()) {
                 Some("artifact") | Some("future_incompat") => return,
                 _ => {
-                    let level = val.get("level").and_then(|v| v.as_str()).unwrap_or_default();
-                    let msg = val.get("message").and_then(|v| v.as_str()).unwrap_or_default();
+                    let level = val
+                        .get("level")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let msg = val
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
                     if let Some(rendered) = val.get("rendered").and_then(|v| v.as_str()) {
                         if level.starts_with("error") && !msg.starts_with("aborting due to") {
                             self.errors.lock().unwrap().push(rendered.to_owned());
@@ -271,9 +277,7 @@ fn is_probe_call(args: &[OsString]) -> bool {
         let Some(s) = arg.to_str() else { continue };
         if s == "--emit" || s.starts_with("--emit=") {
             has_emit = true;
-        } else if matches!(s, "-vV" | "-V" | "--version" | "--print")
-            || s.starts_with("--print=")
-        {
+        } else if matches!(s, "-vV" | "-V" | "--version" | "--print") || s.starts_with("--print=") {
             has_probe_flag = true;
         }
     }
@@ -376,8 +380,15 @@ fn run_recorded_with_mode(
         None => {
             let permit = jobserver::acquire(settings, args);
             tracing::debug!("rustc start");
-            let code =
-                run_permitted_in(program, args, cwd, env, Some(&permit), stderr_mode, on_rmeta);
+            let code = run_permitted_in(
+                program,
+                args,
+                cwd,
+                env,
+                Some(&permit),
+                stderr_mode,
+                on_rmeta,
+            );
             tracing::debug!("rustc end");
             code
         }

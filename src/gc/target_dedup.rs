@@ -36,7 +36,10 @@ fn walk(dir: &Path, dry_run: bool, out: &mut Vec<(PathBuf, u64)>) {
         if t.is_dir() {
             walk(&path, dry_run, out);
         } else if t.is_file() {
-            if e.file_name().to_string_lossy().starts_with(DEDUP_TMP_PREFIX) {
+            if e.file_name()
+                .to_string_lossy()
+                .starts_with(DEDUP_TMP_PREFIX)
+            {
                 // Clean up temp files left by a crashed earlier dedup instead
                 // of treating them as dedup keepers.
                 if !dry_run {
@@ -117,11 +120,13 @@ pub fn dedup(dirs: &[PathBuf], dry_run: bool) -> Result<DedupStats> {
             // Check private_size before hashing: if every file in this size
             // bucket is already fully shared (e.g., store clones), skip reading
             // and hashing GBs of data for zero gain.
-            let sized: Vec<(PathBuf, Option<u64>)> =
-                paths.into_iter().map(|p| {
+            let sized: Vec<(PathBuf, Option<u64>)> = paths
+                .into_iter()
+                .map(|p| {
                     let priv_sz = private_size(&p);
                     (p, priv_sz)
-                }).collect();
+                })
+                .collect();
             if sized.iter().all(|(_, p)| *p == Some(0)) {
                 continue;
             }

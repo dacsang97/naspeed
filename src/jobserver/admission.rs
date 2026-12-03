@@ -188,9 +188,9 @@ impl SwapSample {
 pub fn swap_growth(prev: Option<SwapSample>, now_ms: u64, swapped_out: u64) -> (SwapSample, bool) {
     // On wall-clock rollback (`now_ms < p.at_ms`), discard any future hold so
     // a clock jump never stalls builds indefinitely.
-    let hold_from_prev = prev
-        .filter(|p| now_ms >= p.at_ms)
-        .map_or(0, |p| p.hold_until_ms.min(now_ms.saturating_add(SWAP_HOLD_MS)));
+    let hold_from_prev = prev.filter(|p| now_ms >= p.at_ms).map_or(0, |p| {
+        p.hold_until_ms.min(now_ms.saturating_add(SWAP_HOLD_MS))
+    });
     let fresh = SwapSample {
         at_ms: now_ms,
         swapped_out,

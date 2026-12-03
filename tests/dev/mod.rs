@@ -7,15 +7,15 @@
 
 #[path = "../../src/dev/ansi_strip.rs"]
 pub mod ansi_strip;
-#[path = "../../src/dev/go_list.rs"]
-pub mod go_list;
-#[path = "../../src/dev/process_supervisor.rs"]
-pub mod process_supervisor;
-#[path = "../../src/dev/log_bus.rs"]
-pub mod log_bus;
-#[path = "../../src/dev/status_line.rs"]
-pub mod status_line;
-#[path = "../../src/dev/go_dev.rs"]
-pub mod go_dev;
 #[path = "../../src/dev/file_watcher.rs"]
 pub mod file_watcher;
+#[path = "../../src/dev/go_dev.rs"]
+pub mod go_dev;
+#[path = "../../src/dev/go_list.rs"]
+pub mod go_list;
+#[path = "../../src/dev/log_bus.rs"]
+pub mod log_bus;
+#[path = "../../src/dev/process_supervisor.rs"]
+pub mod process_supervisor;
+#[path = "../../src/dev/status_line.rs"]
+pub mod status_line;

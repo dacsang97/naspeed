@@ -104,8 +104,7 @@ pub fn project_id(identity: &str) -> String {
 
 /// View id for one worktree of `project`.
 pub fn view_id(project: &str, worktree: &Path) -> String {
-    let canon = crate::platform::canonicalize(worktree)
-        .unwrap_or_else(|_| worktree.to_path_buf());
+    let canon = crate::platform::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
     id_of(&format!("naspeed/view/1\0{project}\0{}", canon.display()))
 }
 
@@ -114,11 +113,15 @@ pub fn view_id(project: &str, worktree: &Path) -> String {
 pub fn detect_backend(dir: &Path) -> Backend {
     let target = dir.join(format!(".probe-t.{}", std::process::id()));
     let link = dir.join(format!(".probe-l.{}", std::process::id()));
-    let ok = std::fs::write(&target, b"p").is_ok()
-        && crate::platform::symlink(&target, &link).is_ok();
+    let ok =
+        std::fs::write(&target, b"p").is_ok() && crate::platform::symlink(&target, &link).is_ok();
     let _ = std::fs::remove_file(&link);
     let _ = std::fs::remove_file(&target);
-    if ok { Backend::Link } else { Backend::DirectPath }
+    if ok {
+        Backend::Link
+    } else {
+        Backend::DirectPath
+    }
 }
 
 /// A resolved view: per-file canonical paths plus the lease that keeps
@@ -162,13 +165,12 @@ impl View {
     /// canonical object path (direct-path backend).
     pub fn resolve(&self, logical: &str) -> Option<PathBuf> {
         match self.manifest.backend {
-            Backend::Link => {
-                self.manifest
-                    .files
-                    .iter()
-                    .any(|f| f.path == logical)
-                    .then(|| self.worktree.join(logical))
-            }
+            Backend::Link => self
+                .manifest
+                .files
+                .iter()
+                .any(|f| f.path == logical)
+                .then(|| self.worktree.join(logical)),
             Backend::DirectPath => self.canonical(logical),
         }
     }
@@ -275,16 +277,19 @@ pub fn materialize(
     };
 
     let mut backend = backend;
-    if backend == Backend::Link {
-        if let Err(e) = link_all(store, &manifest, worktree) {
-            // Filesystem said yes to the probe but a link failed: back out
-            // and serve direct paths instead of leaving a half view.
-            let _ = remove_links(&manifest, worktree);
-            backend = Backend::DirectPath;
-            let _ = e;
-        }
+    if backend == Backend::Link
+        && let Err(e) = link_all(store, &manifest, worktree)
+    {
+        // Filesystem said yes to the probe but a link failed: back out
+        // and serve direct paths instead of leaving a half view.
+        let _ = remove_links(&manifest, worktree);
+        backend = Backend::DirectPath;
+        let _ = e;
     }
-    let manifest = ViewManifest { backend, ..manifest };
+    let manifest = ViewManifest {
+        backend,
+        ..manifest
+    };
 
     let ns = worktree.join(NS_DIR);
     std::fs::create_dir_all(&ns).with_context(|| format!("create {}", ns.display()))?;

@@ -120,8 +120,7 @@ impl Manifest {
     /// Iterate every recorded `env_deps` set (newest primary set first, then
     /// historical variants).
     pub fn all_env_deps(&self) -> impl Iterator<Item = &[String]> {
-        std::iter::once(self.env_deps.as_slice())
-            .chain(self.variants.iter().map(Vec::as_slice))
+        std::iter::once(self.env_deps.as_slice()).chain(self.variants.iter().map(Vec::as_slice))
     }
 
     /// Merge `previous`'s `env_deps` sets behind `self.env_deps`, keeping up

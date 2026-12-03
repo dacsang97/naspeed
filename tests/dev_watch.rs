@@ -43,7 +43,7 @@ fn pid_alive(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
-/// `ns dev` running in the background with its combined output captured.
+/// `ns dev --no-tui` running in the background with stdout captured.
 struct DevSession {
     child: Child,
     log: Arc<Mutex<String>>,
@@ -66,7 +66,7 @@ impl DevSession {
             }
         }
         let mut child = cmd
-            .arg("dev")
+            .args(["dev", "--no-tui"])
             .current_dir(ws)
             .env("RUSTC_WRAPPER", NASPEED)
             .env("CARGO_TARGET_DIR", ws.join("target"))
@@ -78,22 +78,17 @@ impl DevSession {
             .env("NASPEED_NO_AUTO_GC", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         let log = Arc::new(Mutex::new(String::new()));
-        for pipe in [
-            Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>,
-            Box::new(child.stderr.take().unwrap()),
-        ] {
-            let log = log.clone();
-            std::thread::spawn(move || {
-                for line in BufReader::new(pipe).lines().map_while(Result::ok) {
-                    eprintln!("  | {line}");
-                    log.lock().unwrap().push_str(&(line + "\n"));
-                }
-            });
-        }
+        let pipe = child.stdout.take().unwrap();
+        let stdout_log = log.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                eprintln!("  | {line}");
+                stdout_log.lock().unwrap().push_str(&(line + "\n"));
+            }
+        });
         DevSession {
             child,
             log,
@@ -158,6 +153,15 @@ impl DevSession {
 
 impl Drop for DevSession {
     fn drop(&mut self) {
+        // Kill the detached stdout holders from the orphan scenario first;
+        // they keep the app's pipe open and would linger for minutes.
+        let log = self.log();
+        for line in log.lines() {
+            if let Some(Ok(pid)) = line.strip_prefix("orphan pid ").map(str::parse::<i32>) {
+                // SAFETY: pid came from a hook in our own fixture app.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
         // Never leave a server behind when an assertion fails mid-scenario.
         if self.child.try_wait().ok().flatten().is_none() {
             // SAFETY: signalling our own child.
@@ -202,6 +206,7 @@ fn dev_loop_rebuilds_restarts_and_cleans_up() {
     let rebuild = Duration::from_secs(120);
     dev.wait_log("[ns] started hello-server", 1, first_build);
     dev.wait_body("hello v1", Duration::from_secs(10));
+    dev.wait_log("listening on", 1, Duration::from_secs(5));
     // Startup goes straight to `cargo build`: no `cargo check` pass first
     // (it compiled every dependency twice), and cargo's own progress streams
     // before the app starts, so a cold workspace shows what it compiles.
@@ -256,8 +261,37 @@ fn dev_loop_rebuilds_restarts_and_cleans_up() {
     assert_ne!(dev.app_pid(), pid_before);
     assert!(!pid_alive(pid_before), "old server must be gone");
 
+    // A detached writer holding the app's stdout open after the app dies must
+    // not stall the loop: the crash below is still detected and restarted,
+    // and shutdown stays responsive while the pipe has no EOF.
+    //
+    // The hook lives behind an .env flag, so enabling it only restarts.
+    let builds = dev.count("; building hello-server");
+    std::fs::write(ws.join(".env"), "GREETING_SUFFIX=-env\nORPHAN_STDOUT=1\n").unwrap();
+    dev.wait_log("[ns] started hello-server", 5, Duration::from_secs(30));
+    dev.wait_log("orphan pid", 1, Duration::from_secs(10));
+    assert_eq!(
+        dev.count("; building hello-server"),
+        builds,
+        "an .env change must not rebuild"
+    );
+
+    // A crashed app restarts automatically without any file change, so a
+    // failure outside the watched inputs still recovers.
+    let crashed = dev.app_pid();
+    // SAFETY: killing our own dev app; SIGKILL avoids graceful-exit handling.
+    unsafe { libc::kill(crashed, libc::SIGKILL) };
+    dev.wait_log(
+        "exited (signal: 9 (SIGKILL)); restarting",
+        1,
+        Duration::from_secs(15),
+    );
+    dev.wait_log("[ns] started hello-server", 6, Duration::from_secs(30));
+    dev.wait_body("hello v3-env", Duration::from_secs(10));
+    assert!(dev.app_pid() != crashed && !pid_alive(crashed));
+
     // An event storm (200 new files at once) causes exactly one rebuild.
-    dev.wait_log("[ns] started hello-server", 4, Duration::from_secs(10));
+    dev.wait_log("[ns] started hello-server", 6, Duration::from_secs(10));
     let (builds, starts) = (
         dev.count("building hello-server"),
         dev.count("[ns] started"),

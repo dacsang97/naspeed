@@ -89,9 +89,7 @@ pub(crate) fn sweep(
         }
         let path = entry.path();
         let marker = read_entry(&path.join(LEASE))?;
-        if path == current
-            || (marker.is_some() && marker.as_deref() != Some(owner.as_bytes()))
-        {
+        if path == current || (marker.is_some() && marker.as_deref() != Some(owner.as_bytes())) {
             keep_all.push(path);
         } else {
             // Owned by this binary, or orphaned without a lease: both age
@@ -149,7 +147,9 @@ pub(crate) fn sweep(
     for path in remove_generations.into_iter().chain(remove_images) {
         fs::remove_dir_all(path)?;
     }
-    if (generations != 0 || images != 0) && std::env::var_os("NASPEED_LAZY_RUN_REPORT").as_deref() == Some(std::ffi::OsStr::new("1")) {
+    if (generations != 0 || images != 0)
+        && std::env::var_os("NASPEED_LAZY_RUN_REPORT").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
         eprintln!("naspeed app cache GC: removed {generations} generations and {images} images");
     }
     Ok(())
