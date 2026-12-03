@@ -725,12 +725,13 @@ fn file_stamp_matches(stamp: &FileStamp, plan_created_secs: i64) -> bool {
     }
 
     // For content-hashed source/manifest files:
-    // - On coarse whole-second filesystems (`nanos == 0`) or small files
-    //   (`<= 64 KiB`) modified within 2s of plan creation, verify the BLAKE3
-    //   content hash to defeat same-tick edits (e.g. rapid test edits).
-    // - Otherwise, a matching `(size, mtime_secs, mtime_nanos)` is a fast hit.
-    let maybe_racy = (nanos == 0 || meta.len() <= 64 * 1024)
-        && (plan_created_secs - secs).abs() <= RACY_WINDOW_SECS;
+    // - On coarse whole-second filesystems (`nanos == 0`), verify the BLAKE3
+    //   content hash if modified within 2s of plan creation to defeat same-second
+    //   edits.
+    // - On nanosecond filesystems (macOS APFS, Linux ext4/btrfs/xfs, NTFS),
+    //   any edit advances `mtime_nanos`, so a matching `(size, mtime_secs,
+    //   mtime_nanos)` is a safe, zero-read stat hit.
+    let maybe_racy = nanos == 0 && (plan_created_secs - secs).abs() <= RACY_WINDOW_SECS;
     if stat_matches && !maybe_racy {
         return true;
     }
