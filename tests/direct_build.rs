@@ -372,3 +372,120 @@ fn manifest_and_build_script_changes_fallback_soundly() {
     ));
     assert_eq!(String::from_utf8_lossy(&out4.stdout), "again:built:20\n");
 }
+
+#[test]
+fn zero_cargo_test_cached_replay_and_edit_rebuild() {
+    let sandbox = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let root = sandbox.path();
+    let ns = root.join("ns");
+    let store = root.join("store");
+    let ws = root.join("ws");
+    fs::create_dir(&store).unwrap();
+    symlink(NASPEED, &ns).unwrap();
+    write_three_crate_workspace(&ws);
+
+    // Add unit tests to `zb-app` (bin-only crate) and `zb-mid` (lib crate).
+    fs::write(
+        ws.join("mid/src/lib.rs"),
+        "pub fn doubled() -> u32 { zb_core::value() * 2 }\n\
+         #[cfg(test)] mod tests { #[test] fn mid_works() { assert_eq!(super::doubled(), 20); } }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("app/src/main.rs"),
+        "fn main() { println!(\"{}\", zb_mid::doubled()); }\n\
+         #[cfg(test)] mod tests { #[test] fn app_works() { assert_eq!(zb_mid::doubled(), 20); } }\n",
+    )
+    .unwrap();
+
+    // 1. Cold `ns test --offline -p zb-app` (records units + test binaries + TestPlan).
+    let cold = assert_ok(run_ns(
+        &ns,
+        &store,
+        &ws,
+        &["test", "--offline", "-p", "zb-app"],
+        None,
+    ));
+    assert!(
+        String::from_utf8_lossy(&cold.stdout).contains("test tests::app_works ... ok"),
+        "stdout:\n{}",
+        String::from_utf8_lossy(&cold.stdout)
+    );
+
+    // 2. Repeated `ns test` with FAKE_CARGO: Tier 0 hit + cached replay (0 cargo, 0 rustc!).
+    let cached = assert_ok(run_ns(
+        &ns,
+        &store,
+        &ws,
+        &["test", "--offline", "-p", "zb-app"],
+        Some(FAKE_CARGO),
+    ));
+    assert!(
+        String::from_utf8_lossy(&cached.stderr).contains("(cached)"),
+        "expected cached test replay, stderr:\n{}",
+        String::from_utf8_lossy(&cached.stderr)
+    );
+    assert!(String::from_utf8_lossy(&cached.stdout).contains("test tests::app_works ... ok"));
+
+    // 3. Edit upstream `zb-core/src/lib.rs` to break the assertion (10 -> 99) ->
+    //    `ns test` with FAKE_CARGO rebuilds core -> pipelines mid -> rebuilds app test
+    //    and reports test failure, with ZERO cargo!
+    fs::write(
+        ws.join("core/src/lib.rs"),
+        "#[inline(never)]\npub fn value() -> u32 { 99 }\n",
+    )
+    .unwrap();
+    let failed = run_ns(
+        &ns,
+        &store,
+        &ws,
+        &["test", "--offline", "-p", "zb-app"],
+        Some(FAKE_CARGO),
+    );
+    assert!(!failed.status.success(), "expected test failure after value -> 99");
+    let fail_out = String::from_utf8_lossy(&failed.stdout);
+    assert!(
+        fail_out.contains("test tests::app_works ... FAILED"),
+        "expected real test failure output, got:\nstdout:\n{fail_out}\nstderr:\n{}",
+        String::from_utf8_lossy(&failed.stderr)
+    );
+
+    // 4. Update the assertion in `app/src/main.rs` to 198 -> passes with ZERO cargo!
+    fs::write(
+        ws.join("app/src/main.rs"),
+        "fn main() { println!(\"{}\", zb_mid::doubled()); }\n\
+         #[cfg(test)] mod tests { #[test] fn app_works() { assert_eq!(zb_mid::doubled(), 198); } }\n",
+    )
+    .unwrap();
+    let passed = assert_ok(run_ns(
+        &ns,
+        &store,
+        &ws,
+        &["test", "--offline", "-p", "zb-app"],
+        Some(FAKE_CARGO),
+    ));
+    assert!(String::from_utf8_lossy(&passed.stdout).contains("test tests::app_works ... ok"));
+
+    // 5. Also verify `--lib` test on a library crate (`zb-mid`) runs Zero-Cargo.
+    fs::write(
+        ws.join("mid/src/lib.rs"),
+        "pub fn doubled() -> u32 { zb_core::value() * 2 }\n\
+         #[cfg(test)] mod tests { #[test] fn mid_works() { assert_eq!(super::doubled(), 198); } }\n",
+    )
+    .unwrap();
+    assert_ok(run_ns(
+        &ns,
+        &store,
+        &ws,
+        &["test", "--offline", "--lib", "-p", "zb-mid", "--", "--nocapture"],
+        None,
+    ));
+    let mid_cached = assert_ok(run_ns(
+        &ns,
+        &store,
+        &ws,
+        &["test", "--offline", "--lib", "-p", "zb-mid", "--", "--nocapture"],
+        Some(FAKE_CARGO),
+    ));
+    assert!(String::from_utf8_lossy(&mid_cached.stderr).contains("(cached)"));
+}

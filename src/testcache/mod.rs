@@ -212,6 +212,13 @@ fn store_totals(project: &Project) -> Option<usage_log::Totals> {
 }
 
 pub fn run(args: TestArgs) -> Result<u8> {
+    // Zero-Cargo fast path: skips `cargo metadata` and `cargo test` when a
+    // valid test build plan exists (Tier 0 ~10 ms cached replay; Tier 1 direct
+    // in-process DAG rebuild + testcache run on `.rs` edits).
+    if let Some(code) = crate::engine::direct_build::try_test(&args)? {
+        return Ok(code);
+    }
+
     let project = if args.no_cache {
         None
     } else {
@@ -225,6 +232,25 @@ pub fn run(args: TestArgs) -> Result<u8> {
             (cmd, None)
         }
     };
+    let record_ctx = project.as_ref().and_then(|p| {
+        if plan.is_some() {
+            crate::engine::direct_build::prepare_test_recording(p, &args.cargo_args)
+        } else {
+            None
+        }
+    });
+    if let Some(ref rec) = record_ctx {
+        cmd.env(crate::engine::direct_build::RECORD_PLAN_ENV, &rec.units_file);
+        cmd.env(
+            crate::engine::direct_build::RECORD_TEST_BINS_ENV,
+            &rec.bins_file,
+        );
+        if std::env::var_os("RUSTC_WRAPPER").is_none()
+            && let Some(wrapper) = crate::engine::direct_build::wrapper_exe()
+        {
+            cmd.env("RUSTC_WRAPPER", wrapper);
+        }
+    }
     let shown: Vec<String> = args
         .cargo_args
         .iter()
@@ -257,8 +283,22 @@ pub fn run(args: TestArgs) -> Result<u8> {
         .env(crate::ui::INDENT_ENV, (crate::ui::depth() + 1).to_string())
         .status()
         .context("run cargo test")?;
-    drop(plan);
     let code = exit_code(status);
+    if let (Some(project), Some(rec)) = (&project, record_ctx) {
+        if code == 0
+            && let Some(ref plan_file) = plan
+        {
+            crate::engine::direct_build::finish_test_recording(
+                project,
+                &args.cargo_args,
+                &plan_file.0,
+                rec,
+            );
+        } else {
+            rec.cleanup();
+        }
+    }
+    drop(plan);
     let binaries = summary
         .as_ref()
         .map(|(_, _, lines)| read_lines(lines))
@@ -389,8 +429,9 @@ fn write_summary(
 }
 
 /// One binary's line in the `--summarize` file, if one was asked for.
-fn summarize(entry: serde_json::Value) {
-    let Some(path) = std::env::var_os(SUMMARY_ENV) else {
+fn summarize(entry: serde_json::Value, summary_path: Option<&Path>) {
+    let env_path = summary_path.is_none().then(|| std::env::var_os(SUMMARY_ENV)).flatten();
+    let Some(path) = summary_path.or_else(|| env_path.as_deref().map(Path::new)) else {
         return;
     };
     if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -419,11 +460,43 @@ fn passthrough(binary: &Path, args: &[OsString]) -> i32 {
 
 /// `naspeed __test-run <binary> <args…>`, started by cargo.
 pub fn run_binary(binary: &Path, args: &[OsString]) -> i32 {
+    if let Some(rec) = std::env::var_os(crate::engine::direct_build::RECORD_TEST_BINS_ENV)
+        && !rec.is_empty()
+    {
+        crate::engine::direct_build::record_test_bin_invocation(Path::new(&rec), binary, args);
+    }
     let code = try_cached_run(binary, args);
     hash_memo::flush();
     match code {
         Some(code) => code,
         None => passthrough(binary, args),
+    }
+}
+
+/// Run one test binary in-process with explicit `TestPlan`, `cwd`, and `env`
+/// (used by Zero-Cargo `ns test` so cached replays spawn zero subprocesses).
+pub(crate) fn run_binary_in(
+    binary: &Path,
+    args: &[OsString],
+    plan: &TestPlan,
+    cwd: &Path,
+    env: &crate::wrapper::Env,
+    explain: bool,
+    summary_path: Option<&Path>,
+) -> i32 {
+    let code = try_cached_run_in(binary, args, plan, cwd, env, explain, summary_path, true);
+    hash_memo::flush();
+    match code {
+        Some(code) => code,
+        None => crate::wrapper::run_permitted_in(
+            binary,
+            args,
+            cwd,
+            env,
+            None,
+            crate::wrapper::StderrMode::Raw,
+            None,
+        ),
     }
 }
 
@@ -497,8 +570,24 @@ fn changed_components(last: &LastRun, now: &[(String, String)]) -> Vec<String> {
 
 fn try_cached_run(binary: &Path, args: &[OsString]) -> Option<i32> {
     let plan = TestPlan::read(Path::new(&std::env::var_os(PLAN_ENV)?)).ok()?;
-    hash_memo::init(&plan.store);
     let env = current_env();
+    let cwd = std::env::current_dir().ok()?;
+    let explain = std::env::var_os(EXPLAIN_ENV).is_some();
+    try_cached_run_in(binary, args, &plan, &cwd, &env, explain, None, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_cached_run_in(
+    binary: &Path,
+    args: &[OsString],
+    plan: &TestPlan,
+    cwd: &Path,
+    env: &crate::wrapper::Env,
+    explain: bool,
+    summary_path: Option<&Path>,
+    explicit_env: bool,
+) -> Option<i32> {
+    hash_memo::init(&plan.store);
     let manifest_dir = PathBuf::from(env.get("CARGO_MANIFEST_DIR")?);
     let package = plan.packages.get(&manifest_dir)?;
     let str_args: Vec<String> = args
@@ -508,15 +597,14 @@ fn try_cached_run(binary: &Path, args: &[OsString]) -> Option<i32> {
     if !test_key::cacheable_args(&str_args) {
         return None;
     }
-    let cwd = std::env::current_dir().ok()?;
     let k = test_key::key(
-        &plan,
+        plan,
         package,
         &RunContext {
             binary,
             args: &str_args,
-            env: &env,
-            cwd: &cwd,
+            env,
+            cwd,
             manifest_dir: &manifest_dir,
         },
     )
@@ -524,7 +612,6 @@ fn try_cached_run(binary: &Path, args: &[OsString]) -> Option<i32> {
     .ok()?;
     let settings = Settings::load();
     let store = Store::open(&plan.store, settings.cow_mode).ok()?;
-    let explain = std::env::var_os(EXPLAIN_ENV).is_some();
     let name = binary
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -552,7 +639,7 @@ fn try_cached_run(binary: &Path, args: &[OsString]) -> Option<i32> {
         .and_then(|b| serde_json::from_slice::<TestResult>(&b).ok())
         .filter(|r| r.version == TEST_RESULT_VERSION && r.key == k.key);
     let reason = match &stored {
-        Some(result) => match stale_reason(result, &plan, &env) {
+        Some(result) => match stale_reason(result, plan, env) {
             None => {
                 let _ = std::io::stdout().write_all(result.stdout.as_bytes());
                 let _ = std::io::stdout().flush();
@@ -575,16 +662,19 @@ fn try_cached_run(binary: &Path, args: &[OsString]) -> Option<i32> {
                 let _ = filetime::set_file_mtime(&path, filetime::FileTime::now());
                 // gc renames the log away under the exclusive lock.
                 let _lock = store.shared_lock();
-                summarize(serde_json::json!({
-                    "binary": name,
-                    "package": manifest_dir.strip_prefix(&plan.workspace_root).unwrap_or(&manifest_dir),
-                    "key": k.key,
-                    "status": "replayed",
-                    "ms": result.run_ms,
-                    "traced": result.inputs.is_some(),
-                    "components": components_json(&k.components),
-                    "inputs": result.inputs,
-                }));
+                summarize(
+                    serde_json::json!({
+                        "binary": name,
+                        "package": manifest_dir.strip_prefix(&plan.workspace_root).unwrap_or(&manifest_dir),
+                        "key": k.key,
+                        "status": "replayed",
+                        "ms": result.run_ms,
+                        "traced": result.inputs.is_some(),
+                        "components": components_json(&k.components),
+                        "inputs": result.inputs,
+                    }),
+                    summary_path,
+                );
                 store.append_usage(&Record::TestHit {
                     key: k.key,
                     saved_ms: result.run_ms,
@@ -621,12 +711,31 @@ fn try_cached_run(binary: &Path, args: &[OsString]) -> Option<i32> {
     let log = store.tmp_path("trace");
     let child_env = lib
         .as_deref()
-        .map(|l| trace::child_env(l, &log, &env))
+        .map(|l| trace::child_env(l, &log, env))
         .unwrap_or_default();
     let started = Instant::now();
-    let output = run_teed_env(binary, args, &child_env)
-        .inspect_err(|e| crate::ui_error!(format!("failed to run {}: {e:#}", binary.display())))
-        .ok()?;
+    let output = if explicit_env {
+        let mut merged = env.clone();
+        for (k, v) in &child_env {
+            merged.insert(
+                k.to_string_lossy().into_owned(),
+                v.to_string_lossy().into_owned(),
+            );
+        }
+        crate::wrapper::execute::run_teed_in(
+            binary,
+            args,
+            cwd,
+            &merged,
+            None,
+            crate::wrapper::StderrMode::Raw,
+            None,
+        )
+    } else {
+        run_teed_env(binary, args, &child_env)
+    }
+    .inspect_err(|e| crate::ui_error!(format!("failed to run {}: {e:#}", binary.display())))
+    .ok()?;
     let run_ms = started.elapsed().as_millis() as u64;
     let code = exit_code(output.status);
     let summary_base = serde_json::json!({
@@ -641,13 +750,13 @@ fn try_cached_run(binary: &Path, args: &[OsString]) -> Option<i32> {
         let mut e = summary_base.clone();
         e["status"] = "failed".into();
         e["exit_code"] = code.into();
-        summarize(e);
+        summarize(e, summary_path);
     }
     if code == 0
         && let (Some(stdout), Some(stderr)) = (output.stdout, output.stderr)
     {
         let traced = lib.as_ref().and_then(|_| {
-            let mut excl = trace::Exclusions::new(&plan.target_dir, &plan.store, &env);
+            let mut excl = trace::Exclusions::new(&plan.target_dir, &plan.store, env);
             // Scoped plans track only the package's binaries in the key;
             // let the trace record executions of the others instead.
             if plan.bins == crate::project::ns_config::TestBinsMode::Scoped
@@ -655,13 +764,13 @@ fn try_cached_run(binary: &Path, args: &[OsString]) -> Option<i32> {
             {
                 excl.allow_profile_bins(profile, &plan.all_bins);
             }
-            trace::collect(&log, binary, &env, &excl)
+            trace::collect(&log, binary, env, &excl)
         });
         let complete = traced.as_ref().is_some_and(|t| !t.partial);
         let workspace_files = if complete {
             None
         } else {
-            test_key::workspace_files_hash(&plan).ok()
+            test_key::workspace_files_hash(plan).ok()
         };
         if explain && lib.is_some() && !complete {
             note(
@@ -709,7 +818,7 @@ fn try_cached_run(binary: &Path, args: &[OsString]) -> Option<i32> {
         })
         .into();
         e["inputs"] = serde_json::to_value(&inputs).unwrap_or_default();
-        summarize(e);
+        summarize(e, summary_path);
         let result = TestResult {
             version: TEST_RESULT_VERSION,
             key: k.key.clone(),

@@ -81,6 +81,22 @@ pub enum StderrMode {
     CaptureRustcJson(Arc<DiagnosticSink>),
 }
 
+/// Callback invoked as soon as `rustc` emits its `.rmeta` metadata artifact,
+/// allowing downstream non-linking libraries to start compiling in parallel
+/// with upstream LLVM codegen (Cargo-style pipelining).
+pub type RmetaCallback = Arc<dyn Fn() + Send + Sync>;
+
+pub(crate) fn is_rmeta_artifact_line(line: &str) -> bool {
+    if !line.contains("\"metadata\"") || !line.contains("\"artifact\"") {
+        return false;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+        return false;
+    };
+    val.get("$message_type").and_then(|v| v.as_str()) == Some("artifact")
+        && val.get("emit").and_then(|v| v.as_str()) == Some("metadata")
+}
+
 /// Format one line of rustc stderr for human display when running without Cargo.
 /// Returns `None` to suppress internal Cargo-protocol JSON notifications.
 pub(crate) fn render_rustc_stderr_line(line: &str) -> Option<String> {
@@ -146,7 +162,7 @@ pub fn passthrough(program: &Path, args: &[OsString]) -> i32 {
 pub fn run_permitted(program: &Path, args: &[OsString], permit: Option<&RustcPermit>) -> i32 {
     let mut cmd = Command::new(program);
     cmd.args(args);
-    run_command_permitted(program, cmd, permit, StderrMode::Raw)
+    run_command_permitted(program, cmd, permit, StderrMode::Raw, None)
 }
 
 /// Run a command with explicit working directory and environment under a permit.
@@ -157,10 +173,11 @@ pub fn run_permitted_in(
     env: &Env,
     permit: Option<&RustcPermit>,
     stderr_mode: StderrMode,
+    on_rmeta: Option<RmetaCallback>,
 ) -> i32 {
     let mut cmd = Command::new(program);
     cmd.args(args).current_dir(cwd).env_clear().envs(env);
-    run_command_permitted(program, cmd, permit, stderr_mode)
+    run_command_permitted(program, cmd, permit, stderr_mode, on_rmeta)
 }
 
 fn run_command_permitted(
@@ -168,8 +185,9 @@ fn run_command_permitted(
     mut cmd: Command,
     permit: Option<&RustcPermit>,
     stderr_mode: StderrMode,
+    on_rmeta: Option<RmetaCallback>,
 ) -> i32 {
-    if !matches!(stderr_mode, StderrMode::Raw) {
+    if !matches!(stderr_mode, StderrMode::Raw) || on_rmeta.is_some() {
         cmd.stderr(Stdio::piped());
     }
     if matches!(stderr_mode, StderrMode::CaptureRustcJson(_)) {
@@ -178,6 +196,7 @@ fn run_command_permitted(
     let result = cmd.spawn().and_then(|mut child| {
         let err_thread = child.stderr.take().map(|stderr| {
             let mode = stderr_mode.clone();
+            let mut rmeta_cb = on_rmeta;
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(stderr);
                 let mut line = String::new();
@@ -185,19 +204,31 @@ fn run_command_permitted(
                     line.clear();
                     match reader.read_line(&mut line) {
                         Ok(0) | Err(_) => break,
-                        Ok(_) => match &mode {
-                            StderrMode::Raw => {}
-                            StderrMode::RenderRustcJson => {
-                                if let Some(rendered) = render_rustc_stderr_line(&line) {
+                        Ok(_) => {
+                            if rmeta_cb.is_some()
+                                && is_rmeta_artifact_line(&line)
+                                && let Some(cb) = rmeta_cb.take()
+                            {
+                                cb();
+                            }
+                            match &mode {
+                                StderrMode::Raw => {
                                     let mut out = std::io::stderr().lock();
-                                    let _ = out.write_all(rendered.as_bytes());
+                                    let _ = out.write_all(line.as_bytes());
                                     let _ = out.flush();
                                 }
+                                StderrMode::RenderRustcJson => {
+                                    if let Some(rendered) = render_rustc_stderr_line(&line) {
+                                        let mut out = std::io::stderr().lock();
+                                        let _ = out.write_all(rendered.as_bytes());
+                                        let _ = out.flush();
+                                    }
+                                }
+                                StderrMode::CaptureRustcJson(sink) => {
+                                    sink.push_rustc_line(&line);
+                                }
                             }
-                            StderrMode::CaptureRustcJson(sink) => {
-                                sink.push_rustc_line(&line);
-                            }
-                        },
+                        }
                     }
                 }
             })
@@ -290,27 +321,33 @@ pub fn run_recorded(
     cwd: &Path,
     env: &Env,
 ) -> i32 {
-    run_recorded_with_mode(settings, program, args, cwd, env, StderrMode::RenderRustcJson)
-}
-
-/// Like `run_recorded`, routing rustc diagnostics into `sink` instead of
-/// process stderr (for `ns dev`'s TUI log bus).
-pub fn run_recorded_captured(
-    settings: &Settings,
-    program: &Path,
-    args: &[OsString],
-    cwd: &Path,
-    env: &Env,
-    sink: Arc<DiagnosticSink>,
-) -> i32 {
     run_recorded_with_mode(
         settings,
         program,
         args,
         cwd,
         env,
-        StderrMode::CaptureRustcJson(sink),
+        StderrMode::RenderRustcJson,
+        None,
     )
+}
+
+/// Like `run_recorded`, with an optional metadata-ready pipelining callback and
+/// optional diagnostic sink (used by `direct_build` and `ns dev`).
+pub fn run_recorded_pipelined(
+    settings: &Settings,
+    program: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    env: &Env,
+    sink: Option<Arc<DiagnosticSink>>,
+    on_rmeta: Option<RmetaCallback>,
+) -> i32 {
+    let mode = match sink {
+        Some(s) => StderrMode::CaptureRustcJson(s),
+        None => StderrMode::RenderRustcJson,
+    };
+    run_recorded_with_mode(settings, program, args, cwd, env, mode, on_rmeta)
 }
 
 fn run_recorded_with_mode(
@@ -320,9 +357,10 @@ fn run_recorded_with_mode(
     cwd: &Path,
     env: &Env,
     stderr_mode: StderrMode,
+    on_rmeta: Option<RmetaCallback>,
 ) -> i32 {
     if settings.disabled || is_probe_call(args) {
-        return run_permitted_in(program, args, cwd, env, None, stderr_mode);
+        return run_permitted_in(program, args, cwd, env, None, stderr_mode, on_rmeta);
     }
     match execute::run_in(
         settings,
@@ -332,12 +370,14 @@ fn run_recorded_with_mode(
         env.clone(),
         true,
         stderr_mode.clone(),
+        on_rmeta.clone(),
     ) {
         Some(code) => code,
         None => {
             let permit = jobserver::acquire(settings, args);
             tracing::debug!("rustc start");
-            let code = run_permitted_in(program, args, cwd, env, Some(&permit), stderr_mode);
+            let code =
+                run_permitted_in(program, args, cwd, env, Some(&permit), stderr_mode, on_rmeta);
             tracing::debug!("rustc end");
             code
         }

@@ -49,6 +49,10 @@ use crate::wrapper::{
 /// records each successful local workspace crate invocation as JSONL.
 pub const RECORD_PLAN_ENV: &str = "NASPEED_RECORD_PLAN";
 
+/// Environment variable set during `ns test` Cargo runs so `__test-run`
+/// records every executed test binary, its cwd, base args, and Cargo env.
+pub const RECORD_TEST_BINS_ENV: &str = "NASPEED_RECORD_TEST_BINS";
+
 /// Escape hatch to disable the Zero-Cargo direct build driver completely.
 const DISABLE_ENV: &str = "NASPEED_NO_DIRECT_BUILD";
 
@@ -989,6 +993,37 @@ fn primary_rlib_path(unit: &PlanUnit) -> Option<PathBuf> {
         .map(|o| o.path.clone())
 }
 
+fn primary_rmeta_path(unit: &PlanUnit) -> Option<PathBuf> {
+    unit.outputs
+        .iter()
+        .find(|o| o.path.extension().is_some_and(|e| e == "rmeta"))
+        .map(|o| o.path.clone())
+}
+
+/// True when `consumer` is a non-linking library whose `--extern` references
+/// to `dep` exclusively point at `.rmeta` files, allowing `consumer` to start
+/// compiling as soon as `dep` emits its `.rmeta` (overlapping with `dep`'s
+/// LLVM codegen).
+fn consumes_only_rmeta(consumer: &PlanUnit, dep: &PlanUnit) -> bool {
+    if is_linking_unit(consumer) || is_linking_unit(dep) {
+        return false;
+    }
+    let Some(inv) = &consumer.invocation else {
+        return false;
+    };
+    let dep_outputs: HashSet<&Path> = dep.outputs.iter().map(|o| o.path.as_path()).collect();
+    let mut matched_any = false;
+    for ext in &inv.extern_paths {
+        if dep_outputs.contains(ext.as_path()) {
+            matched_any = true;
+            if ext.extension().and_then(|e| e.to_str()) != Some("rmeta") {
+                return false;
+            }
+        }
+    }
+    matched_any
+}
+
 struct UnitRunSnapshot {
     idx: usize,
     old_rmeta: Option<String>,
@@ -996,9 +1031,14 @@ struct UnitRunSnapshot {
     code: i32,
 }
 
-/// Execute dirty workspace units in topological waves directly in-process
-/// (zero Cargo!), using `.rmeta` early cutoff to skip recompiling downstream
-/// non-LTO libraries when only private function bodies changed.
+enum DagEvent {
+    RmetaReady(usize),
+    Finished(UnitRunSnapshot),
+}
+
+/// Event-driven, barrier-free in-process DAG executor (zero Cargo!) with true
+/// `rustc` `.rmeta` pipelining (`lib -> lib` overlap while upstream runs LLVM
+/// codegen) and `.rmeta`/`.rlib` early cutoff.
 fn execute_direct_dag(
     plan: &mut BuildPlan,
     dirty_direct: &[usize],
@@ -1008,218 +1048,274 @@ fn execute_direct_dag(
     let n = plan.units.len();
     let mut api_dirty = vec![false; n];
     let mut code_dirty = vec![false; n];
-    let mut settled = vec![false; n];
+    let mut rmeta_ready = vec![false; n];
+    let mut full_done = vec![false; n];
+    let mut started = vec![false; n];
+    let mut old_rmeta_file_hashes: Vec<Option<String>> = vec![None; n];
 
     for &idx in dirty_direct {
         api_dirty[idx] = true;
     }
 
-    let mut settled_count = 0;
-    while settled_count < n {
-        let mut to_run = Vec::new();
-        let mut to_skip = Vec::new();
-        for i in 0..n {
-            if settled[i] {
-                continue;
-            }
-            if !plan.units[i].deps.iter().all(|&d| settled[d]) {
-                continue;
-            }
-            let needs_rebuild = api_dirty[i] || (code_dirty[i] && is_linking_unit(&plan.units[i]));
-            if needs_rebuild {
-                to_run.push(i);
-            } else {
-                to_skip.push(i);
-            }
-        }
-        if to_run.is_empty() && to_skip.is_empty() {
-            anyhow::bail!("cycle in direct build unit DAG");
-        }
+    // Precompute which (consumer, dep) edges can pipeline on `.rmeta`.
+    let pipelinable: Vec<HashSet<usize>> = (0..n)
+        .map(|i| {
+            plan.units[i]
+                .deps
+                .iter()
+                .copied()
+                .filter(|&d| consumes_only_rmeta(&plan.units[i], &plan.units[d]))
+                .collect()
+        })
+        .collect();
 
-        // Process skipped units: mark settled and forward `code_dirty` through
-        // non-LTO libraries so downstream executables still relink!
-        for i in to_skip {
-            settled[i] = true;
-            settled_count += 1;
-            if code_dirty[i] {
-                debug!(
-                    crate_name = %plan.units[i].crate_name,
-                    "direct_build: rmeta early cutoff skipped recompile"
-                );
-                for &d in &plan.units[i].dependents {
-                    code_dirty[d] = true;
-                }
-            }
-        }
+    let mut first_error: Option<i32> = None;
+    let mut uplift_error: Option<anyhow::Error> = None;
 
-        if to_run.is_empty() {
-            continue;
-        }
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel::<DagEvent>();
+        let mut in_flight: usize = 0;
 
-        // Prepare each runnable unit (capture pre-compile `.rmeta` / `.rlib`
-        // identity and refresh non-CARGO env-deps from ambient env).
-        let mut prepared = Vec::with_capacity(to_run.len());
-        for &idx in &to_run {
-            let unit = &mut plan.units[idx];
-            let rlib = (!is_linking_unit(unit))
-                .then(|| primary_rlib_path(unit))
-                .flatten();
-            let old_rmeta = rlib
-                .as_deref()
-                .and_then(|p| extern_identity::rmeta_identity(p).ok());
-            let old_rlib_hash = rlib
-                .as_deref()
-                .and_then(|p| hash_file(p).ok())
-                .map(|h| h.to_hex().to_string());
-
-            let inv = unit
-                .invocation
-                .as_mut()
-                .context("missing recorded invocation")?;
-            // Sync non-CARGO `# env-dep:` variables from the caller's ambient env.
-            for var in unit.env_deps.keys() {
-                if var.starts_with("CARGO_") {
-                    continue;
-                }
-                match std::env::var(var) {
-                    Ok(val) => {
-                        inv.env.insert(var.clone(), val);
+        loop {
+            // 1. Settle any unstarted units whose deps are all `full_done` and
+            //    that do NOT need rebuilding (forwarding `code_dirty` through
+            //    non-LTO libraries).
+            let mut progressed = true;
+            while progressed {
+                progressed = false;
+                for i in 0..n {
+                    if started[i] {
+                        continue;
                     }
-                    Err(_) => {
-                        inv.env.remove(var);
+                    if !plan.units[i].deps.iter().all(|&d| full_done[d]) {
+                        continue;
+                    }
+                    let needs_rebuild =
+                        api_dirty[i] || (code_dirty[i] && is_linking_unit(&plan.units[i]));
+                    if !needs_rebuild {
+                        started[i] = true;
+                        rmeta_ready[i] = true;
+                        full_done[i] = true;
+                        progressed = true;
+                        if code_dirty[i] {
+                            debug!(
+                                crate_name = %plan.units[i].crate_name,
+                                "direct_build: rmeta early cutoff skipped recompile"
+                            );
+                            for &dep in &plan.units[i].dependents {
+                                code_dirty[dep] = true;
+                            }
+                        }
                     }
                 }
             }
-            let os_args: Vec<OsString> = inv.args.iter().map(OsString::from).collect();
-            prepared.push((
-                idx,
-                old_rmeta,
-                old_rlib_hash,
-                inv.program.clone(),
-                os_args,
-                inv.cwd.clone(),
-                inv.env.clone(),
-            ));
-        }
 
-        // Execute the wave in parallel via `std::thread::scope`.
-        let outcomes: Vec<UnitRunSnapshot> = if prepared.len() == 1 {
-            let (idx, old_rmeta, old_rlib_hash, program, os_args, cwd, env) =
-                prepared.into_iter().next().unwrap();
-            let code = match &sink {
-                Some(s) => crate::wrapper::run_recorded_captured(
-                    settings,
-                    &program,
-                    &os_args,
-                    &cwd,
-                    &env,
-                    Arc::clone(s),
-                ),
-                None => crate::wrapper::run_recorded(settings, &program, &os_args, &cwd, &env),
+            // 2. Spawn all newly runnable dirty units (immediately on RmetaReady
+            //    for pipelinable `lib -> lib` edges, or on full_done otherwise).
+            if first_error.is_none() && uplift_error.is_none() {
+                for idx in 0..n {
+                    if started[idx] {
+                        continue;
+                    }
+                    let needs_rebuild =
+                        api_dirty[idx] || (code_dirty[idx] && is_linking_unit(&plan.units[idx]));
+                    if !needs_rebuild {
+                        continue;
+                    }
+                    let deps_ready = plan.units[idx].deps.iter().all(|&d| {
+                        if pipelinable[idx].contains(&d) {
+                            rmeta_ready[d]
+                        } else {
+                            full_done[d]
+                        }
+                    });
+                    if !deps_ready {
+                        continue;
+                    }
+
+                    let unit = &mut plan.units[idx];
+                    let rlib = (!is_linking_unit(unit))
+                        .then(|| primary_rlib_path(unit))
+                        .flatten();
+                    let old_rmeta = rlib
+                        .as_deref()
+                        .and_then(|p| extern_identity::rmeta_identity(p).ok());
+                    let old_rlib_hash = rlib
+                        .as_deref()
+                        .and_then(|p| hash_file(p).ok())
+                        .map(|h| h.to_hex().to_string());
+                    old_rmeta_file_hashes[idx] = primary_rmeta_path(unit)
+                        .as_deref()
+                        .and_then(|p| hash_file(p).ok())
+                        .map(|h| h.to_hex().to_string());
+
+                    let Some(inv) = unit.invocation.as_mut() else {
+                        first_error = Some(1);
+                        break;
+                    };
+                    for var in unit.env_deps.keys() {
+                        if var.starts_with("CARGO_") {
+                            continue;
+                        }
+                        match std::env::var(var) {
+                            Ok(val) => {
+                                inv.env.insert(var.clone(), val);
+                            }
+                            Err(_) => {
+                                inv.env.remove(var);
+                            }
+                        }
+                    }
+
+                    let has_pipelined_dependent = unit
+                        .dependents
+                        .iter()
+                        .any(|&u| pipelinable[u].contains(&idx));
+                    let program = inv.program.clone();
+                    let os_args: Vec<OsString> = inv.args.iter().map(OsString::from).collect();
+                    let cwd = inv.cwd.clone();
+                    let env = inv.env.clone();
+                    let tx_done = tx.clone();
+                    let sink_clone = sink.clone();
+                    let on_rmeta: Option<crate::wrapper::RmetaCallback> =
+                        has_pipelined_dependent.then(|| {
+                            let tx_meta = tx.clone();
+                            Arc::new(move || {
+                                let _ = tx_meta.send(DagEvent::RmetaReady(idx));
+                            }) as crate::wrapper::RmetaCallback
+                        });
+
+                    started[idx] = true;
+                    in_flight += 1;
+                    scope.spawn(move || {
+                        let code = crate::wrapper::run_recorded_pipelined(
+                            settings,
+                            &program,
+                            &os_args,
+                            &cwd,
+                            &env,
+                            sink_clone,
+                            on_rmeta,
+                        );
+                        let _ = tx_done.send(DagEvent::Finished(UnitRunSnapshot {
+                            idx,
+                            old_rmeta,
+                            old_rlib_hash,
+                            code,
+                        }));
+                    });
+                }
+            }
+
+            if in_flight == 0 {
+                break;
+            }
+
+            // 3. Wait for the next pipelining or completion event.
+            let Ok(event) = rx.recv() else {
+                break;
             };
-            vec![UnitRunSnapshot {
-                idx,
-                old_rmeta,
-                old_rlib_hash,
-                code,
-            }]
-        } else {
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = prepared
-                    .into_iter()
-                    .map(
-                        |(idx, old_rmeta, old_rlib_hash, program, os_args, cwd, env)| {
-                            let sink_clone = sink.clone();
-                            scope.spawn(move || {
-                                let code = match sink_clone {
-                                    Some(s) => crate::wrapper::run_recorded_captured(
-                                        settings, &program, &os_args, &cwd, &env, s,
-                                    ),
-                                    None => crate::wrapper::run_recorded(
-                                        settings, &program, &os_args, &cwd, &env,
-                                    ),
-                                };
-                                UnitRunSnapshot {
-                                    idx,
-                                    old_rmeta,
-                                    old_rlib_hash,
-                                    code,
+            match event {
+                DagEvent::RmetaReady(idx) => {
+                    if !rmeta_ready[idx] {
+                        rmeta_ready[idx] = true;
+                        let rmeta_changed = match (
+                            primary_rmeta_path(&plan.units[idx])
+                                .as_deref()
+                                .and_then(|p| hash_file(p).ok())
+                                .map(|h| h.to_hex().to_string()),
+                            &old_rmeta_file_hashes[idx],
+                        ) {
+                            (Some(new_h), Some(old_h)) => &new_h != old_h,
+                            _ => true,
+                        };
+                        if rmeta_changed {
+                            debug!(
+                                crate_name = %plan.units[idx].crate_name,
+                                "direct_build: rmeta ready, pipelining downstream libs"
+                            );
+                            for &u in &plan.units[idx].dependents {
+                                if pipelinable[u].contains(&idx) {
+                                    api_dirty[u] = true;
                                 }
-                            })
-                        },
-                    )
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join().unwrap_or(UnitRunSnapshot {
-                            idx: usize::MAX,
-                            old_rmeta: None,
-                            old_rlib_hash: None,
-                            code: 1,
-                        })
-                    })
-                    .collect()
-            })
-        };
-
-        // Check for compilation failure before propagating.
-        if let Some(failed) = outcomes.iter().find(|o| o.code != 0) {
-            return Ok(failed.code);
-        }
-
-        // Post-compile: uplift executables, refresh stamps, propagate `.rmeta` early cutoff.
-        for outcome in outcomes {
-            let idx = outcome.idx;
-            settled[idx] = true;
-            settled_count += 1;
-
-            // Uplift rebuilt executable into `<profile>/<bin_name>`.
-            if let Some((src, dst)) = plan.units[idx].uplift.clone() {
-                uplift_executable(&src, &dst)
-                    .with_context(|| format!("uplift {} -> {}", src.display(), dst.display()))?;
-                plan.units[idx].uplift_stamp = stamp_artifact(&dst);
-            }
-
-            // Refresh `.d` files, env-deps, and output stamps from disk.
-            refresh_unit_stamps(&mut plan.units[idx]);
-
-            // Decide downstream dirty propagation.
-            let dependents = plan.units[idx].dependents.clone();
-            if dependents.is_empty() {
-                continue;
-            }
-            let rlib = (!is_linking_unit(&plan.units[idx]))
-                .then(|| primary_rlib_path(&plan.units[idx]))
-                .flatten();
-            let (propagate_api, propagate_code) = match rlib {
-                Some(ref rlib_path) if outcome.old_rmeta.is_some() => {
-                    let new_rmeta = extern_identity::rmeta_identity(rlib_path).ok();
-                    let new_rlib_hash = hash_file(rlib_path).ok().map(|h| h.to_hex().to_string());
-                    if new_rlib_hash.is_some() && new_rlib_hash == outcome.old_rlib_hash {
-                        // Byte-identical `.rlib` (e.g. comment-only edit): zero propagation!
-                        (false, false)
-                    } else if new_rmeta == outcome.old_rmeta {
-                        // `.rmeta` unchanged, `.o` changed: early cutoff!
-                        (false, true)
-                    } else {
-                        (true, true)
+                            }
+                        }
                     }
                 }
-                _ => (true, true),
-            };
+                DagEvent::Finished(outcome) => {
+                    in_flight -= 1;
+                    let idx = outcome.idx;
+                    rmeta_ready[idx] = true;
+                    full_done[idx] = true;
+                    if outcome.code != 0 {
+                        first_error = first_error.or(Some(outcome.code));
+                        continue;
+                    }
 
-            for d in dependents {
-                if propagate_api {
-                    api_dirty[d] = true;
-                }
-                if propagate_code {
-                    code_dirty[d] = true;
+                    // Uplift rebuilt executable into `<profile>/<bin_name>`.
+                    if let Some((src, dst)) = plan.units[idx].uplift.clone() {
+                        if let Err(e) = uplift_executable(&src, &dst).with_context(|| {
+                            format!("uplift {} -> {}", src.display(), dst.display())
+                        }) {
+                            if uplift_error.is_none() {
+                                uplift_error = Some(e);
+                            }
+                            continue;
+                        }
+                        plan.units[idx].uplift_stamp = stamp_artifact(&dst);
+                    }
+
+                    // Refresh `.d` files, env-deps, and output stamps from disk.
+                    refresh_unit_stamps(&mut plan.units[idx]);
+
+                    // Decide downstream dirty propagation.
+                    let dependents = plan.units[idx].dependents.clone();
+                    if dependents.is_empty() {
+                        continue;
+                    }
+                    let rlib = (!is_linking_unit(&plan.units[idx]))
+                        .then(|| primary_rlib_path(&plan.units[idx]))
+                        .flatten();
+                    let (propagate_api, propagate_code) = match rlib {
+                        Some(ref rlib_path) if outcome.old_rmeta.is_some() => {
+                            let new_rmeta = extern_identity::rmeta_identity(rlib_path).ok();
+                            let new_rlib_hash =
+                                hash_file(rlib_path).ok().map(|h| h.to_hex().to_string());
+                            if new_rlib_hash.is_some() && new_rlib_hash == outcome.old_rlib_hash {
+                                // Byte-identical `.rlib` (e.g. comment-only edit): zero propagation!
+                                (false, false)
+                            } else if new_rmeta == outcome.old_rmeta {
+                                // `.rmeta` unchanged, `.o` changed: early cutoff!
+                                (false, true)
+                            } else {
+                                (true, true)
+                            }
+                        }
+                        _ => (true, true),
+                    };
+
+                    for d in dependents {
+                        if propagate_api {
+                            api_dirty[d] = true;
+                        }
+                        if propagate_code {
+                            code_dirty[d] = true;
+                        }
+                    }
                 }
             }
         }
-    }
+    });
 
+    if let Some(err) = uplift_error {
+        return Err(err);
+    }
+    if let Some(code) = first_error {
+        return Ok(code);
+    }
+    if !full_done.iter().all(|&d| d) {
+        anyhow::bail!("cycle in direct build unit DAG");
+    }
     Ok(0)
 }
 
@@ -2216,4 +2312,758 @@ pub(crate) fn try_dev_build(
         }
         UnitCheck::NeedsCargo(_) => Ok(None),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Cargo `ns test` driver
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RecordedTestBin {
+    binary: PathBuf,
+    base_args: Vec<String>,
+    cwd: PathBuf,
+    cargo_env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TestBuildPlan {
+    version: u32,
+    build: BuildPlan,
+    test_bins: Vec<RecordedTestBin>,
+    test_plan_path: PathBuf,
+}
+
+pub(crate) struct TestRecording {
+    pub units_file: PathBuf,
+    pub bins_file: PathBuf,
+    plan_path: PathBuf,
+    test_plan_dst: PathBuf,
+}
+
+impl TestRecording {
+    pub(crate) fn cleanup(self) {
+        let _ = std::fs::remove_file(&self.units_file);
+        let _ = std::fs::remove_file(&self.bins_file);
+    }
+}
+
+fn split_test_args(args: &[OsString]) -> (&[OsString], &[OsString]) {
+    if let Some(pos) = args.iter().position(|a| a == "--") {
+        (&args[..pos], &args[pos + 1..])
+    } else {
+        (args, &[])
+    }
+}
+
+fn is_supported_test_cargo_args(cargo_part: &[OsString]) -> bool {
+    if !is_supported_cargo_args(cargo_part) {
+        return false;
+    }
+    for arg in cargo_part {
+        let Some(s) = arg.to_str() else {
+            return false;
+        };
+        if matches!(s, "--doc" | "--fail-fast" | "--no-fail-fast") {
+            if s == "--doc" {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn excludes_doctests(cargo_part: &[OsString]) -> bool {
+    cargo_part.iter().any(|a| {
+        a.to_str().is_some_and(|s| {
+            matches!(
+                s,
+                "--lib"
+                    | "--bin"
+                    | "--bins"
+                    | "--test"
+                    | "--tests"
+                    | "--example"
+                    | "--examples"
+                    | "--bench"
+                    | "--benches"
+                    | "--no-run"
+            ) || s.starts_with("--bin=")
+                || s.starts_with("--test=")
+                || s.starts_with("--example=")
+                || s.starts_with("--bench=")
+        })
+    })
+}
+
+fn test_shape_key(workspace_root: &Path, cwd: &Path, cargo_part: &[OsString]) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"naspeed-test-direct-plan-v1\x1f");
+    h.update(workspace_root.to_string_lossy().as_bytes());
+    h.update(b"\x1f");
+    h.update(cwd.to_string_lossy().as_bytes());
+    h.update(b"\x1f");
+    for arg in cargo_part {
+        // Normalize out `--no-fail-fast` so it doesn't fragment plans.
+        if arg == "--no-fail-fast" {
+            continue;
+        }
+        h.update(arg.to_string_lossy().as_bytes());
+        h.update(b"\x1e");
+    }
+    h.finalize().to_hex()[..32].to_owned()
+}
+
+/// Called from `testcache::run_binary` when `NASPEED_RECORD_TEST_BINS` is set.
+pub(crate) fn record_test_bin_invocation(record_path: &Path, binary: &Path, args: &[OsString]) {
+    let Ok(cwd) = std::env::current_dir() else {
+        return;
+    };
+    let Some(base_args) = args
+        .iter()
+        .map(|a| a.to_str().map(str::to_owned))
+        .collect::<Option<Vec<String>>>()
+    else {
+        return;
+    };
+    let mut cargo_env = BTreeMap::new();
+    for (k, v) in current_env() {
+        if (k.starts_with("CARGO_") && k != "CARGO_MAKEFLAGS")
+            || matches!(
+                k.as_str(),
+                "OUT_DIR" | "DYLD_FALLBACK_LIBRARY_PATH" | "LD_LIBRARY_PATH"
+            )
+        {
+            cargo_env.insert(k, v);
+        }
+    }
+    let rec = RecordedTestBin {
+        binary: normalize_path(&cwd.join(binary)),
+        base_args,
+        cwd: normalize_path(&cwd),
+        cargo_env,
+    };
+    if let Ok(mut line) = serde_json::to_string(&rec) {
+        line.push('\n');
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(record_path)
+        {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+}
+
+fn selected_packages_have_lib(project: &crate::project::Project, cargo_part: &[OsString]) -> bool {
+    let mut selected: Vec<String> = Vec::new();
+    let mut all = false;
+    let mut iter = cargo_part.iter();
+    while let Some(arg) = iter.next() {
+        let Some(s) = arg.to_str() else { continue };
+        match s {
+            "-p" | "--package" => {
+                if let Some(pkg) = iter.next().and_then(|v| v.to_str()) {
+                    selected.push(pkg.to_owned());
+                }
+            }
+            "--workspace" | "--all" => all = true,
+            other if other.starts_with("--package=") => {
+                selected.push(other["--package=".len()..].to_owned());
+            }
+            _ => {}
+        }
+    }
+    if all {
+        return project.graph.members.iter().any(|m| m.has_lib);
+    }
+    if !selected.is_empty() {
+        return project
+            .graph
+            .members
+            .iter()
+            .any(|m| selected.contains(&m.name) && m.has_lib);
+    }
+    let cwd = std::env::current_dir()
+        .map(|p| normalize_path(&p))
+        .unwrap_or_default();
+    if let Some(member) = project
+        .graph
+        .members
+        .iter()
+        .find(|m| normalize_path(&m.dir) == cwd)
+    {
+        return member.has_lib;
+    }
+    project.graph.members.iter().any(|m| m.has_lib)
+}
+
+pub(crate) fn prepare_test_recording(
+    project: &crate::project::Project,
+    cargo_args: &[OsString],
+) -> Option<TestRecording> {
+    if disabled_by_env() {
+        return None;
+    }
+    if std::env::var_os("RUSTC_WORKSPACE_WRAPPER").is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    let (cargo_part, _) = split_test_args(cargo_args);
+    if !is_supported_test_cargo_args(cargo_part) {
+        return None;
+    }
+    // Only record when doctests won't run (either excluded by flags or none of
+    // the selected packages has a `lib` target).
+    if !excludes_doctests(cargo_part) && selected_packages_have_lib(project, cargo_part) {
+        return None;
+    }
+    let cwd = normalize_path(&std::env::current_dir().ok()?);
+    let root = normalize_path(&project.graph.root);
+    let target_dir = normalize_path(&project.graph.target_dir);
+    let plan_dir = target_dir.join(".naspeed-plan");
+    std::fs::create_dir_all(&plan_dir).ok()?;
+    let key = test_shape_key(&root, &cwd, cargo_part);
+    let seq = UPLIFT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let units_file = plan_dir.join(format!(".test-units-{pid}-{seq}.jsonl"));
+    let bins_file = plan_dir.join(format!(".test-bins-{pid}-{seq}.jsonl"));
+    let _ = std::fs::remove_file(&units_file);
+    let _ = std::fs::remove_file(&bins_file);
+    Some(TestRecording {
+        units_file,
+        bins_file,
+        plan_path: plan_dir.join(format!("test-{key}.json")),
+        test_plan_dst: plan_dir.join(format!("testplan-{key}.json")),
+    })
+}
+
+fn load_cached_invocations_in_plan_dir(plan_dir: &Path) -> Vec<RecordedInvocation> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(plan_dir) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".json") || name.starts_with("testplan-") || name.starts_with('.') {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if name.starts_with("test-") {
+            if let Ok(tp) = serde_json::from_str::<TestBuildPlan>(&text) {
+                for u in tp.build.units {
+                    if let Some(inv) = u.invocation {
+                        out.push(inv);
+                    }
+                }
+            }
+        } else if let Ok(p) = serde_json::from_str::<BuildPlan>(&text) {
+            for u in p.units {
+                if let Some(inv) = u.invocation {
+                    out.push(inv);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn finish_test_recording(
+    project: &crate::project::Project,
+    cargo_args: &[OsString],
+    tmp_test_plan_path: &Path,
+    rec: TestRecording,
+) {
+    let recorded_units = read_recorded_invocations(&rec.units_file);
+    let mut test_bins: Vec<RecordedTestBin> = std::fs::File::open(&rec.bins_file)
+        .ok()
+        .map(|f| {
+            BufReader::new(f)
+                .lines()
+                .map_while(Result::ok)
+                .filter_map(|l| serde_json::from_str(&l).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let _ = std::fs::remove_file(&rec.units_file);
+    let _ = std::fs::remove_file(&rec.bins_file);
+
+    let (cargo_part, binary_part) = split_test_args(cargo_args);
+    let no_run = cargo_part.iter().any(|a| a == "--no-run");
+    if !no_run && test_bins.is_empty() {
+        return;
+    }
+    // Strip the trailing `-- <binary_part>` args from each recorded test bin so
+    // subsequent calls with different `-- <args>` reuse the same plan.
+    let trailing: Vec<String> = binary_part
+        .iter()
+        .filter_map(|a| a.to_str().map(str::to_owned))
+        .collect();
+    if !trailing.is_empty() {
+        for tb in &mut test_bins {
+            if tb.base_args.ends_with(&trailing) {
+                let keep = tb.base_args.len() - trailing.len();
+                tb.base_args.truncate(keep);
+            }
+        }
+    }
+
+    // Persist the TestPlan JSON so Zero-Cargo `ns test` never needs `cargo metadata`.
+    if let Ok(bytes) = std::fs::read(tmp_test_plan_path) {
+        let seq = UPLIFT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = rec
+            .test_plan_dst
+            .with_file_name(format!(".tp-tmp-{}-{seq}", std::process::id()));
+        if std::fs::write(&tmp, bytes).is_err() || std::fs::rename(&tmp, &rec.test_plan_dst).is_err()
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+    } else {
+        return;
+    }
+
+    let root = normalize_path(&project.graph.root);
+    let target_dir = normalize_path(&project.graph.target_dir);
+    let plan_dir = target_dir.join(".naspeed-plan");
+
+    // Index all known recorded invocations (newly recorded take priority over
+    // previously saved plans in `.naspeed-plan/`).
+    let mut inv_by_stem: HashMap<(PathBuf, String), RecordedInvocation> = HashMap::new();
+    for inv in load_cached_invocations_in_plan_dir(&plan_dir) {
+        inv_by_stem.insert((inv.out_dir.clone(), inv.output_stem.clone()), inv);
+    }
+    for inv in recorded_units {
+        inv_by_stem.insert((inv.out_dir.clone(), inv.output_stem.clone()), inv);
+    }
+    let mut output_to_stem: HashMap<PathBuf, (PathBuf, String)> = HashMap::new();
+    for ((out_dir, stem), inv) in &inv_by_stem {
+        for p in collect_unit_outputs(out_dir, stem, inv.is_executable) {
+            output_to_stem.insert(p, (out_dir.clone(), stem.clone()));
+        }
+    }
+
+    // Seed with recorded test binaries and any `CARGO_BIN_EXE_*` binaries plus
+    // all newly recorded units, then close transitively over `--extern` edges.
+    let mut needed_stems: BTreeSet<(PathBuf, String)> = BTreeSet::new();
+    let mut queue: Vec<(PathBuf, String)> = Vec::new();
+    let mut unrecorded_bins: Vec<PathBuf> = Vec::new();
+
+    for tb in &test_bins {
+        if let Some(key) = output_to_stem.get(&tb.binary) {
+            if needed_stems.insert(key.clone()) {
+                queue.push(key.clone());
+            }
+        } else {
+            unrecorded_bins.push(tb.binary.clone());
+        }
+        for (k, v) in &tb.cargo_env {
+            if k.starts_with("CARGO_BIN_EXE_") {
+                let p = normalize_path(Path::new(v));
+                if let Some(key) = output_to_stem.get(&p)
+                    && needed_stems.insert(key.clone())
+                {
+                    queue.push(key.clone());
+                }
+            }
+        }
+    }
+    // If `--no-run` had no executed bins, seed with everything just recorded.
+    if queue.is_empty() {
+        for key in inv_by_stem.keys() {
+            if needed_stems.insert(key.clone()) {
+                queue.push(key.clone());
+            }
+        }
+    }
+
+    let mut unrecorded_workspace_rlibs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut external_dep_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    while let Some(key) = queue.pop() {
+        let Some(inv) = inv_by_stem.get(&key) else {
+            continue;
+        };
+        for ext in &inv.extern_paths {
+            if let Some(up_key) = output_to_stem.get(ext) {
+                if needed_stems.insert(up_key.clone()) {
+                    queue.push(up_key.clone());
+                }
+            } else if ext.is_file() {
+                if let Some(dep_file) = derive_dep_info_from_filenames(std::slice::from_ref(ext))
+                    && let Ok(raw) = std::fs::read_to_string(&dep_file)
+                    && cache_key::dep_info_files(&raw)
+                        .iter()
+                        .any(|f| normalize_path(&root.join(f)).starts_with(&root))
+                {
+                    unrecorded_workspace_rlibs.insert(ext.clone());
+                } else {
+                    external_dep_paths.insert(ext.clone());
+                }
+            }
+        }
+    }
+
+    // Build `PlanUnit`s for all recorded + unrecorded workspace units.
+    let mut units: Vec<PlanUnit> = Vec::new();
+    let mut local_out_dirs: BTreeSet<(PathBuf, PathBuf)> = BTreeSet::new();
+
+    for key in &needed_stems {
+        let Some(inv) = inv_by_stem.get(key) else {
+            continue;
+        };
+        if let Some(od) = inv.env.get("OUT_DIR")
+            && let Some(mdir) = &inv.manifest_dir
+        {
+            local_out_dirs.insert((normalize_path(Path::new(od)), mdir.clone()));
+        }
+        let dep_path = inv.out_dir.join(format!("{}.d", inv.output_stem));
+        let dep_info_path = dep_path.is_file().then_some(dep_path);
+        let (dep_files, env_deps) =
+            read_dep_info_stamps(dep_info_path.as_deref(), &inv.cwd, Some(&inv.env));
+        let output_paths = collect_unit_outputs(&inv.out_dir, &inv.output_stem, inv.is_executable);
+        let outputs: Vec<FileStamp> = output_paths
+            .iter()
+            .filter_map(|p| stamp_artifact(p))
+            .collect();
+        let unit_key = format!(
+            "{}|{}|{}",
+            inv.out_dir.display(),
+            inv.output_stem,
+            inv.input_path.display()
+        );
+        units.push(PlanUnit {
+            unit_key,
+            crate_name: inv.crate_name.clone(),
+            crate_types: inv.crate_types.clone(),
+            is_executable: inv.is_executable,
+            is_proc_macro: inv.is_proc_macro,
+            uses_lto: inv.uses_lto,
+            invocation: Some(inv.clone()),
+            dep_info_path,
+            dep_files,
+            env_deps,
+            outputs,
+            uplift: None,
+            uplift_stamp: None,
+            deps: Vec::new(),
+            dependents: Vec::new(),
+        });
+    }
+
+    // Track unrecorded fresh workspace test binaries or workspace libs for Tier 0 soundness.
+    for path in unrecorded_bins
+        .into_iter()
+        .chain(unrecorded_workspace_rlibs.into_iter())
+    {
+        let dep_info_path = derive_dep_info_from_filenames(std::slice::from_ref(&path));
+        let (dep_files, env_deps) = read_dep_info_stamps(dep_info_path.as_deref(), &root, None);
+        let outputs: Vec<FileStamp> = stamp_artifact(&path).into_iter().collect();
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        units.push(PlanUnit {
+            unit_key: format!("unrecorded|{}", path.display()),
+            crate_name: name,
+            crate_types: Vec::new(),
+            is_executable: true,
+            is_proc_macro: false,
+            uses_lto: false,
+            invocation: None,
+            dep_info_path,
+            dep_files,
+            env_deps,
+            outputs,
+            uplift: None,
+            uplift_stamp: None,
+            deps: Vec::new(),
+            dependents: Vec::new(),
+        });
+    }
+
+    if units.is_empty() {
+        return;
+    }
+
+    // Wire DAG edges between units.
+    let mut output_owner: HashMap<PathBuf, usize> = HashMap::new();
+    for (idx, u) in units.iter().enumerate() {
+        for o in &u.outputs {
+            output_owner.insert(normalize_path(&o.path), idx);
+        }
+    }
+    for idx in 0..units.len() {
+        let externs = units[idx]
+            .invocation
+            .as_ref()
+            .map(|i| i.extern_paths.clone())
+            .unwrap_or_default();
+        let mut upstream = BTreeSet::new();
+        for ext in externs {
+            if let Some(&owner) = output_owner.get(&ext)
+                && owner != idx
+            {
+                upstream.insert(owner);
+            }
+        }
+        units[idx].deps = upstream.into_iter().collect();
+    }
+    for idx in 0..units.len() {
+        let deps = units[idx].deps.clone();
+        for d in deps {
+            units[d].dependents.push(idx);
+        }
+    }
+
+    // Collect manifest, config, toolchain, `ns.toml`, `build.rs`, `src/bin/`, `tests/` triggers.
+    let home = cargo_home();
+    let mut manifest_files: Vec<FileStamp> = Vec::new();
+    let mut absent_probes: Vec<PathBuf> = Vec::new();
+    let mut watched_dirs: Vec<DirStamp> = Vec::new();
+    let mut cargo_env_triggers: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut has_untracked_build_script = false;
+    let mut seen_files: HashSet<PathBuf> = HashSet::new();
+    let mut seen_absent: HashSet<PathBuf> = HashSet::new();
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+
+    let mut track_path = |p: PathBuf| {
+        let p = normalize_path(&p);
+        if p.is_file() {
+            if seen_files.insert(p.clone())
+                && let Some(s) = stamp_file(&p)
+            {
+                manifest_files.push(s);
+            }
+        } else if p.is_dir() {
+            if seen_dirs.insert(p.clone())
+                && let Some(d) = stamp_dir(&p)
+            {
+                watched_dirs.push(d);
+            }
+        } else if seen_absent.insert(p.clone()) {
+            absent_probes.push(p);
+        }
+    };
+
+    track_path(root.join("Cargo.toml"));
+    track_path(root.join("Cargo.lock"));
+    track_path(root.join("ns.toml"));
+    track_path(root.join("rust-toolchain.toml"));
+    track_path(root.join("rust-toolchain"));
+    track_path(root.join(".cargo/config.toml"));
+    track_path(root.join(".cargo/config"));
+    track_path(home.join("config.toml"));
+    track_path(home.join("config"));
+
+    for m in &project.graph.members {
+        track_path(m.manifest_path.clone());
+        track_path(m.dir.join("build.rs"));
+        track_path(m.dir.join("src/bin"));
+        track_path(m.dir.join("tests"));
+        for entry in ["src/main.rs", "src/lib.rs"] {
+            let p = m.dir.join(entry);
+            if !p.exists() {
+                track_path(p);
+            }
+        }
+    }
+
+    for (out_dir, manifest_dir) in &local_out_dirs {
+        let stdout_path = crate::target_layout::build_script_stdout(out_dir);
+        let Ok(text) = std::fs::read_to_string(&stdout_path) else {
+            has_untracked_build_script = true;
+            continue;
+        };
+        let declared = rerun_inputs(&text);
+        if declared.is_empty() {
+            has_untracked_build_script = true;
+            continue;
+        }
+        for item in declared {
+            if let Some(rel) = item.strip_prefix("file:") {
+                track_path(manifest_dir.join(rel));
+            } else if let Some(var) = item.strip_prefix("env:") {
+                cargo_env_triggers.insert(var.to_owned(), std::env::var(var).ok());
+            }
+        }
+    }
+
+    let external_deps: Vec<FileStamp> = external_dep_paths
+        .iter()
+        .filter_map(|p| stamp_artifact(p))
+        .collect();
+
+    let tplan = TestBuildPlan {
+        version: PLAN_VERSION,
+        build: BuildPlan {
+            version: PLAN_VERSION,
+            created_unix_secs: now_unix_secs(),
+            workspace_root: root,
+            target_dir,
+            plan_env: capture_plan_env(),
+            manifest_files,
+            absent_probes,
+            watched_dirs,
+            cargo_env_triggers,
+            has_untracked_build_script,
+            external_deps,
+            units,
+            executables: Vec::new(),
+            run_executable: None,
+        },
+        test_bins,
+        test_plan_path: rec.test_plan_dst,
+    };
+
+    let seq = UPLIFT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = rec
+        .plan_path
+        .with_file_name(format!(".tplan-tmp-{}-{seq}", std::process::id()));
+    if let Ok(data) = serde_json::to_vec(&tplan)
+        && std::fs::write(&tmp, data).is_ok()
+    {
+        if std::fs::rename(&tmp, &rec.plan_path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Zero-Cargo fast path for `ns test`. Skips `cargo metadata` and `cargo test`
+/// when a valid `TestBuildPlan` exists: Tier 0 replays cached passes in ~10 ms;
+/// Tier 1 rebuilds only dirty crates/harnesses directly in-process with `.rmeta`
+/// pipelining and runs each test binary via `testcache::run_binary_in`.
+pub(crate) fn try_test(args: &crate::testcache::TestArgs) -> Result<Option<u8>> {
+    if disabled_by_env() || args.summarize {
+        return Ok(None);
+    }
+    if std::env::var_os("RUSTC_WORKSPACE_WRAPPER").is_some_and(|v| !v.is_empty()) {
+        return Ok(None);
+    }
+    let settings = Settings::load();
+    if settings.disabled {
+        return Ok(None);
+    }
+    let (cargo_part, binary_part) = split_test_args(&args.cargo_args);
+    if !is_supported_test_cargo_args(cargo_part) {
+        return Ok(None);
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        return Ok(None);
+    };
+    let cwd = normalize_path(&cwd);
+    let Some(ws) = discover_workspace(&cwd, cargo_part) else {
+        return Ok(None);
+    };
+    let key = test_shape_key(&ws.root, &cwd, cargo_part);
+    let plan_path = ws
+        .target_dir
+        .join(".naspeed-plan")
+        .join(format!("test-{key}.json"));
+
+    let Ok(text) = std::fs::read_to_string(&plan_path) else {
+        return Ok(None);
+    };
+    let Ok(mut tplan) = serde_json::from_str::<TestBuildPlan>(&text) else {
+        return Ok(None);
+    };
+    if tplan.version != PLAN_VERSION || !tplan.test_plan_path.is_file() {
+        return Ok(None);
+    }
+    if !check_cargo_triggers(&tplan.build) {
+        return Ok(None);
+    }
+
+    match classify_units(&tplan.build) {
+        UnitCheck::AllClean => {
+            info!("direct_build(test): tier0 hit (0 cargo, 0 rustc)");
+        }
+        UnitCheck::DirectDirty(dirty_indices) => {
+            if !can_direct_rebuild(&tplan.build, &dirty_indices) {
+                return Ok(None);
+            }
+            info!(
+                dirty = dirty_indices.len(),
+                "direct_build(test): tier1 direct DAG rebuild (0 cargo)"
+            );
+            match execute_direct_dag(&mut tplan.build, &dirty_indices, &settings, None) {
+                Ok(0) => {
+                    tplan.build.created_unix_secs = now_unix_secs();
+                    let seq = UPLIFT_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let tmp = plan_path
+                        .with_file_name(format!(".tplan-tmp-{}-{seq}", std::process::id()));
+                    if let Ok(data) = serde_json::to_vec(&tplan)
+                        && std::fs::write(&tmp, data).is_ok()
+                    {
+                        let _ = std::fs::rename(&tmp, &plan_path);
+                    }
+                }
+                Ok(code) => return Ok(Some(code.clamp(0, 255) as u8)),
+                Err(e) => {
+                    warn!("direct_build(test): tier1 error, falling back to cargo: {e:#}");
+                    return Ok(None);
+                }
+            }
+        }
+        UnitCheck::NeedsCargo(_) => return Ok(None),
+    }
+
+    if cargo_part.iter().any(|a| a == "--no-run") {
+        return Ok(Some(0));
+    }
+
+    let Ok(test_plan) = crate::testcache::test_plan::TestPlan::read(&tplan.test_plan_path) else {
+        return Ok(None);
+    };
+    let ambient_env = current_env();
+    let mut first_fail: Option<i32> = None;
+
+    for tb in &tplan.test_bins {
+        if !tb.binary.is_file() {
+            return Ok(None);
+        }
+        let mut run_args: Vec<OsString> = tb.base_args.iter().map(OsString::from).collect();
+        run_args.extend(binary_part.iter().cloned());
+
+        let mut merged_env = ambient_env.clone();
+        for (k, v) in &tb.cargo_env {
+            merged_env.insert(k.clone(), v.clone());
+        }
+
+        let code = if args.no_cache {
+            crate::wrapper::run_permitted_in(
+                &tb.binary,
+                &run_args,
+                &tb.cwd,
+                &merged_env,
+                None,
+                crate::wrapper::StderrMode::Raw,
+                None,
+            )
+        } else {
+            crate::testcache::run_binary_in(
+                &tb.binary,
+                &run_args,
+                &test_plan,
+                &tb.cwd,
+                &merged_env,
+                args.explain,
+                None,
+            )
+        };
+        if code != 0 {
+            first_fail = first_fail.or(Some(code));
+            if args.fail_fast {
+                break;
+            }
+        }
+    }
+
+    Ok(Some(first_fail.unwrap_or(0).clamp(0, 255) as u8))
 }

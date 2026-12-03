@@ -32,7 +32,10 @@ use super::key_inputs::{self, KeyField, KeyRecord};
 use super::link_inputs::{self, LinkScope};
 use super::rustc_args::{self, RustcInvocation};
 use super::toolchain_fingerprint;
-use super::{Env, StderrMode, current_env, exit_code, render_rustc_stderr_line};
+use super::{
+    Env, RmetaCallback, StderrMode, current_env, exit_code, is_rmeta_artifact_line,
+    render_rustc_stderr_line,
+};
 use crate::config::{CowMode, Settings, cargo_home};
 use crate::engine::rust;
 use crate::jobserver;
@@ -73,14 +76,25 @@ struct Job<'a> {
     cargo_home: PathBuf,
     explicit_process_env: bool,
     stderr_mode: StderrMode,
+    on_rmeta: Option<RmetaCallback>,
 }
 
 pub fn run(settings: &Settings, program: &Path, args: &[OsString]) -> Option<i32> {
     let cwd = std::env::current_dir().ok()?;
     let env = current_env();
-    run_in(settings, program, args, cwd, env, false, StderrMode::Raw)
+    run_in(
+        settings,
+        program,
+        args,
+        cwd,
+        env,
+        false,
+        StderrMode::Raw,
+        None,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_in(
     settings: &Settings,
     program: &Path,
@@ -89,6 +103,7 @@ pub(crate) fn run_in(
     env: Env,
     explicit_process_env: bool,
     stderr_mode: StderrMode,
+    on_rmeta: Option<RmetaCallback>,
 ) -> Option<i32> {
     if !cacheability::is_rustc_program(program) {
         return None;
@@ -219,6 +234,7 @@ pub(crate) fn run_in(
         cargo_home,
         explicit_process_env,
         stderr_mode,
+        on_rmeta,
     };
 
     if let Some(code) = job.try_hit() {
@@ -573,6 +589,7 @@ impl Job<'_> {
                 &self.env,
                 Some(&permit),
                 self.stderr_mode.clone(),
+                self.on_rmeta.clone(),
             )
         } else {
             run_teed_permitted(self.program, &run_args, &[], Some(&permit))
@@ -1312,7 +1329,11 @@ fn tee<R: Read + Send + 'static, W: Write>(src: R, mut dst: W) -> Vec<u8> {
     all
 }
 
-fn tee_stderr<R: Read + Send + 'static>(src: R, mode: StderrMode) -> Vec<u8> {
+fn tee_stderr<R: Read + Send + 'static>(
+    src: R,
+    mode: StderrMode,
+    mut on_rmeta: Option<RmetaCallback>,
+) -> Vec<u8> {
     let mut reader = BufReader::new(src);
     let mut all = Vec::new();
     let mut line = Vec::new();
@@ -1321,6 +1342,14 @@ fn tee_stderr<R: Read + Send + 'static>(src: R, mode: StderrMode) -> Vec<u8> {
         match reader.read_until(b'\n', &mut line) {
             Ok(0) | Err(_) => break,
             Ok(_) => {
+                if on_rmeta.is_some() {
+                    let text = String::from_utf8_lossy(&line);
+                    if is_rmeta_artifact_line(&text)
+                        && let Some(cb) = on_rmeta.take()
+                    {
+                        cb();
+                    }
+                }
                 match &mode {
                     StderrMode::Raw => {
                         let mut dst = std::io::stderr().lock();
@@ -1371,7 +1400,7 @@ pub(crate) fn run_teed_permitted(
 ) -> Result<TeedOutput> {
     let mut cmd = Command::new(program);
     cmd.args(args).envs(envs.iter().map(|(k, v)| (k, v)));
-    run_teed_command(program, cmd, permit, StderrMode::Raw)
+    run_teed_command(program, cmd, permit, StderrMode::Raw, None)
 }
 
 /// Run a rustc command with explicit working directory and environment,
@@ -1384,10 +1413,11 @@ pub(crate) fn run_teed_in(
     env: &Env,
     permit: Option<&jobserver::RustcPermit>,
     stderr_mode: StderrMode,
+    on_rmeta: Option<RmetaCallback>,
 ) -> Result<TeedOutput> {
     let mut cmd = Command::new(program);
     cmd.args(args).current_dir(cwd).env_clear().envs(env);
-    run_teed_command(program, cmd, permit, stderr_mode)
+    run_teed_command(program, cmd, permit, stderr_mode, on_rmeta)
 }
 
 fn run_teed_command(
@@ -1395,6 +1425,7 @@ fn run_teed_command(
     mut cmd: Command,
     permit: Option<&jobserver::RustcPermit>,
     stderr_mode: StderrMode,
+    on_rmeta: Option<RmetaCallback>,
 ) -> Result<TeedOutput> {
     let mut child = cmd
         .stdin(Stdio::inherit())
@@ -1412,7 +1443,7 @@ fn run_teed_command(
             tee(stdout, std::io::stdout())
         }
     });
-    let err_thread = std::thread::spawn(move || tee_stderr(stderr, stderr_mode));
+    let err_thread = std::thread::spawn(move || tee_stderr(stderr, stderr_mode, on_rmeta));
     if let Some(p) = permit {
         p.started(child.id());
     }
