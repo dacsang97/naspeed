@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0](https://github.com/dacsang97/naspeed/compare/v0.14.0...v0.15.0) - 2026-12-03
+
+### Added
+
+- *(compiler)* lazy app patching, no-rustc fast path, default GC ([#57](https://github.com/dacsang97/naspeed/pull/57))
+
 ### Added
 
 - `ns build` and `ns run` for ordinary Cargo projects, without changing `naspeed build` cross targets.
