@@ -259,7 +259,7 @@ full. After a hit on a workspace crate built with incremental, naspeed starts
 the same rustc call detached, with `--out-dir` pointed at a throwaway dir. It
 leaves a finalized session behind, and cargo never sees it. The warm-up starts
 only after the cargo process that ran the build exits. Running alongside the
-build, warm-ups took slots and memory from it: a nazz-core second checkout went
+build, warm-ups took slots and memory from it: a mid-size workspace second checkout went
 from about 12 s to about 20 s.
 
 A warm-up is a background job: it uses only idle capacity and yields to real
@@ -287,7 +287,7 @@ worktree went from 29 s to about 15 s (cargo without naspeed: 10.5 s), and
 later edits match cargo. On the same workspace, the first comment-only edit of a
 low-level crate after a fresh checkout took 21 s with the warm-up and 87 s
 without it. The fresh compile produced different metadata, so all 11 dependent
-crates missed; the warmed session kept it, and they hit. On nazz-core, whose
+crates missed; the warmed session kept it, and they hit. On a workspace whose
 crates compile in 1 to 3 s, there was no measurable difference.
 `warm_incremental = false` turns this off.
 

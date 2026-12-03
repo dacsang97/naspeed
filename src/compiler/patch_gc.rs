@@ -5,7 +5,6 @@ use std::ffi::OsStr;
 use std::fs::{self, File, TryLockError};
 use std::io;
 use std::num::NonZeroUsize;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 const LOCK: &str = "patch-gc.lock";
@@ -89,7 +88,9 @@ pub(crate) fn sweep(
         }
         let path = entry.path();
         let marker = read_entry(&path.join(LEASE))?;
-        if path == current || (marker.is_some() && marker.as_deref() != Some(owner.as_bytes())) {
+        if path == current
+            || (marker.is_some() && marker.as_deref() != Some(owner.as_encoded_bytes()))
+        {
             keep_all.push(path);
         } else {
             // Owned by this binary, or orphaned without a lease: both age
@@ -115,7 +116,7 @@ pub(crate) fn sweep(
     if let Some(entries) = directory(&cache.join("live"))? {
         for entry in entries {
             let entry = entry?;
-            if !entry.file_name().as_bytes().starts_with(b".") {
+            if !entry.file_name().as_encoded_bytes().starts_with(b".") {
                 mark(&entry.path(), &images, true, &mut marked)?;
             }
         }
@@ -236,13 +237,24 @@ fn mark(
     Ok(())
 }
 
+#[cfg(unix)]
+fn os_str_from_bytes(bytes: &[u8]) -> Option<&OsStr> {
+    use std::os::unix::ffi::OsStrExt;
+    Some(OsStr::from_bytes(bytes))
+}
+
+#[cfg(not(unix))]
+fn os_str_from_bytes(bytes: &[u8]) -> Option<&OsStr> {
+    std::str::from_utf8(bytes).ok().map(OsStr::new)
+}
+
 fn mark_image(
     bytes: &[u8],
     images: &Path,
     plan: &Path,
     marked: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
-    let path = Path::new(OsStr::from_bytes(bytes));
+    let path = Path::new(os_str_from_bytes(bytes).ok_or_else(|| invalid(plan))?);
     let relative = path.strip_prefix(images).map_err(|_| invalid(plan))?;
     let mut parts = relative.components();
     let (
@@ -275,6 +287,6 @@ fn lower_hex(byte: u8) -> bool {
 }
 
 fn valid_key(name: &OsStr) -> bool {
-    let bytes = name.as_bytes();
+    let bytes = name.as_encoded_bytes();
     bytes.len() == 64 && bytes.iter().copied().all(lower_hex)
 }

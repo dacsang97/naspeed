@@ -8,7 +8,6 @@
 //! `NASPEED_NO_AUTO_GC` skips it entirely. Always quiet: the wrapper's
 //! stdout belongs to cargo.
 
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -248,12 +247,14 @@ fn sweep_lazy_cache(profile_dir: &Path) -> anyhow::Result<()> {
         patch_gc::sweep(&deps, &deps, std::ffi::OsStr::new(""), keep)?;
     } else {
         for (owner, current) in owners {
-            patch_gc::sweep(
-                &deps,
-                current.as_deref().unwrap_or(&deps),
-                std::ffi::OsStr::from_bytes(&owner),
-                keep,
-            )?;
+            #[cfg(unix)]
+            let owner_os = {
+                use std::os::unix::ffi::OsStrExt;
+                std::ffi::OsStr::from_bytes(&owner).to_os_string()
+            };
+            #[cfg(not(unix))]
+            let owner_os = std::ffi::OsString::from(String::from_utf8_lossy(&owner).into_owned());
+            patch_gc::sweep(&deps, current.as_deref().unwrap_or(&deps), &owner_os, keep)?;
         }
     }
     Ok(())

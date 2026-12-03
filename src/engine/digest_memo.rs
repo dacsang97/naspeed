@@ -95,10 +95,7 @@ pub fn stat_signature(path: &Path) -> io::Result<StatSignature> {
             .map(|d| d.as_nanos() as i64)
             .unwrap_or(i64::MIN),
         ctime_ns: 0,
-        identity: (
-            meta.volume_serial_number().unwrap_or(0),
-            meta.file_index().unwrap_or(0),
-        ),
+        identity: (meta.creation_time(), u64::from(meta.file_attributes())),
     })
 }
 

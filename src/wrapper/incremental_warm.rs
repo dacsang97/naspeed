@@ -12,7 +12,7 @@
 //!
 //! The warm-up waits until the cargo process that ran the wrapper has
 //! exited. Run alongside the build, warm-ups took slots and memory
-//! admission from it: on nazz-core a second checkout went from 12.5-13.6 s
+//! admission from it: on a mid-size workspace a second checkout went from 12.5-13.6 s
 //! to 19.6-19.9 s, while the first deep edit afterwards was no faster.
 //!
 //! After that it is a background job (see `jobserver`): it starts only while

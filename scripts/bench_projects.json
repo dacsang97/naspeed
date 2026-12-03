@@ -1,28 +1,4 @@
 {
-  "nazz-core": {
-    "path": "../nazz-core",
-    "siblings": [],
-    "offline": true,
-    "build_args": [
-      "--workspace",
-      "--all-targets"
-    ],
-    "leaf_file": "crates/nazz-sandbox/src/lib.rs",
-    "deep_file": "crates/nazz-core/src/lib.rs",
-    "test_args": [
-      "--workspace"
-    ],
-    "scenarios": [
-      "cold",
-      "second_checkout",
-      "noop",
-      "leaf_edit",
-      "deep_edit",
-      "test"
-    ],
-    "cold_runs": 1,
-    "edit_runs": 2
-  },
   "naspeed": {
     "path": ".",
     "revision": "7d6e552",

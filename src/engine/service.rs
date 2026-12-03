@@ -14,15 +14,23 @@
 //! planning, keeping behavior correct on Windows until named pipes land.
 
 use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::AtomicBool;
+#[cfg(unix)]
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 
 use super::digest_memo::DigestMemo;
-use super::graph::{ActionId, ActionKind, EngineGraph, Plan};
+#[cfg(unix)]
+use super::graph::{ActionId, ActionKind};
+use super::graph::{EngineGraph, Plan};
+#[cfg(unix)]
 use super::protocol::{self, ActionEntry, ErrorCode, Message, PROTOCOL_VERSION, path_under_roots};
 
 /// Default bound on service lifetime without client activity.
@@ -33,6 +41,7 @@ pub fn service_dir(store_root: &Path) -> PathBuf {
     store_root.join("graph-service")
 }
 
+#[cfg(unix)]
 fn socket_path(dir: &Path) -> PathBuf {
     dir.join("graph.sock")
 }
@@ -41,6 +50,7 @@ fn lock_path(dir: &Path) -> PathBuf {
     dir.join("owner.lock")
 }
 
+#[cfg(unix)]
 fn owner_record_path(dir: &Path) -> PathBuf {
     dir.join("owner.json")
 }
@@ -83,6 +93,7 @@ pub fn try_acquire(store_root: &Path) -> Result<Option<ServiceOwner>> {
     }
 }
 
+#[cfg(unix)]
 fn write_owner_record(dir: &Path) -> Result<()> {
     let record = format!(
         "{{\"pid\":{},\"protocol\":{}}}\n",
@@ -102,7 +113,24 @@ mod imp {
     /// Effective uid of the process on the other end of `stream`.
     #[cfg(target_os = "linux")]
     fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
-        Ok(stream.peer_cred()?.uid())
+        use std::os::unix::io::AsRawFd;
+        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: SO_PEERCRED populates `libc::ucred` for a connected Unix stream socket.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                &mut cred as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        if rc == 0 && len as usize == std::mem::size_of::<libc::ucred>() {
+            Ok(cred.uid)
+        } else {
+            Err(io::Error::last_os_error())
+        }
     }
 
     #[cfg(any(
@@ -421,6 +449,7 @@ mod imp {
     }
 }
 
+#[cfg(unix)]
 fn err(code: ErrorCode, message: &str) -> Message {
     Message::Error {
         code,
@@ -428,6 +457,7 @@ fn err(code: ErrorCode, message: &str) -> Message {
     }
 }
 
+#[cfg(unix)]
 fn language_name(language: super::graph::Language) -> &'static str {
     match language {
         super::graph::Language::Rust => "rust",
@@ -435,6 +465,7 @@ fn language_name(language: super::graph::Language) -> &'static str {
     }
 }
 
+#[cfg(unix)]
 fn plan_reply(plan: &Plan) -> Message {
     Message::PlanReply {
         reload: plan.reload,
@@ -450,6 +481,7 @@ fn plan_reply(plan: &Plan) -> Message {
     }
 }
 
+#[cfg(unix)]
 fn plan_from_reply(reply: Message) -> Result<Plan> {
     let Message::PlanReply {
         reload,

@@ -26,7 +26,7 @@ are disabled. Scratch copies and stores are deleted at the end unless
 --keep-scratch; naspeed/cargo logs are kept under <scratch>/logs/.
 
 Example:
-  python3 -I scripts/bench_suite.py --projects nazz-core \\
+  python3 -I scripts/bench_suite.py --projects naspeed \\
       --out /tmp/baseline.json --cold-runs 2 --edit-runs 3
 """
 import argparse

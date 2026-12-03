@@ -9,6 +9,7 @@
 //! machine the band is lifted again, so the job uses idle performance cores
 //! at its nice level instead of crawling on the efficiency cores.
 
+#[cfg(target_os = "macos")]
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -84,6 +85,7 @@ impl Drop for TreeSampler {
 
 /// Put every process of the tree in (`quiet`) or out of the background
 /// band, touching only those whose band differs from what was last set.
+#[cfg(target_os = "macos")]
 fn keep_band(pids: &[u32], quiet: bool, banded: &mut HashMap<u32, bool>) {
     for pid in pids {
         if banded.insert(*pid, quiet) != Some(quiet) {
@@ -102,7 +104,7 @@ fn footprint(root: u32, pids: &[u32]) -> u64 {
     total.max(process_tree::lifetime_peak_bytes(root).unwrap_or(0))
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
 
