@@ -365,6 +365,7 @@ fn crate_make_writable(p: &Path) {
     #[cfg(windows)]
     {
         let mut perms = std::fs::metadata(p).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
         let _ = std::fs::set_permissions(p, perms);
     }
@@ -375,6 +376,7 @@ fn crate_remove(p: &Path) {
     let _ = std::fs::remove_file(p);
 }
 
+#[cfg(unix)]
 fn count_objects(s: &Store) -> usize {
     fn walk(d: &Path) -> usize {
         std::fs::read_dir(d)

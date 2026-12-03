@@ -752,7 +752,18 @@ pub fn own_objects(cmd: &[String], scope: &LinkScope) -> Vec<PathBuf> {
 pub fn manifest_entries(files: &[PathBuf], ph: &Placeholders) -> Vec<String> {
     files
         .iter()
-        .map(|f| format!("{LINK_DEP}{}", ph.encode(&f.to_string_lossy())))
+        .map(|f| {
+            let encoded = ph.encode(&f.to_string_lossy());
+            let normalized = if encoded.starts_with(PROFILE_TOKEN)
+                || encoded.starts_with(CARGO_HOME_TOKEN)
+                || encoded.starts_with(WORKSPACE_TOKEN)
+            {
+                encoded.replace('\\', "/")
+            } else {
+                encoded
+            };
+            format!("{LINK_DEP}{normalized}")
+        })
         .collect()
 }
 
@@ -794,11 +805,15 @@ pub fn check_link_dep(encoded: &str) -> Result<(), String> {
         };
     }
     let path = Path::new(encoded);
+    let posix_abs = encoded.starts_with('/') && !encoded.starts_with("//");
     let body = encoded.strip_prefix('/').unwrap_or(encoded);
-    if !path.is_absolute() || !plain_segments(body.trim_start_matches(['/', '\\'])) {
+    if !(path.is_absolute() || posix_abs) || !plain_segments(body.trim_start_matches(['/', '\\'])) {
         return Err(format!("{encoded:?} is not a plain absolute path"));
     }
-    if PSEUDO_FS_ROOTS.iter().any(|r| path.starts_with(r)) {
+    if PSEUDO_FS_ROOTS
+        .iter()
+        .any(|r| path.starts_with(r) || encoded == *r || encoded.starts_with(&format!("{r}/")))
+    {
         return Err(format!("{encoded:?} is under a pseudo-filesystem"));
     }
     Ok(())
@@ -820,7 +835,7 @@ const SHARED_ABSOLUTE_EXTENSIONS: &[&str] = &[
 pub fn check_shared_link_dep(encoded: &str) -> Result<(), String> {
     check_link_dep(encoded)?;
     let path = Path::new(encoded);
-    if !path.is_absolute() {
+    if !path.is_absolute() && !encoded.starts_with('/') {
         return Ok(());
     }
     let name = path

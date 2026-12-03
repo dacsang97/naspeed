@@ -375,7 +375,9 @@ fn advertised_paths(stdout: &str, base: &Path) -> Vec<AdvertisedPath> {
         for (i, _) in rest.match_indices(&base) {
             let after_base = i + base.len();
             let end = rest[after_base..]
-                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'))
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'') || (!cfg!(windows) && c == '\\')
+                })
                 .map(|j| after_base + j)
                 .unwrap_or(rest.len());
             let path = PathBuf::from(&rest[i..end]);

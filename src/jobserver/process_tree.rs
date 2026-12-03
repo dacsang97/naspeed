@@ -252,20 +252,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn only_the_child_gets_the_low_priority() {
-        let nice = |pid: &str| {
-            let out = std::process::Command::new("ps")
-                .args(["-o", "nice=", "-p", pid])
-                .output()
-                .unwrap();
-            String::from_utf8_lossy(&out.stdout).trim().to_owned()
-        };
-        let own = nice(&std::process::id().to_string());
+        let own = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
         let mut cmd = std::process::Command::new("sh");
-        cmd.args(["-c", "ps -o nice= -p $$"]);
+        cmd.args(["-c", "sleep 5"]);
         lower_child_priority(&mut cmd);
-        let out = cmd.output().unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "15");
-        assert_eq!(nice(&std::process::id().to_string()), own);
+        let mut child = cmd.spawn().unwrap();
+        let child_nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, child.id() as libc::id_t) };
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(child_nice, 15);
+        assert_eq!(unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) }, own);
     }
 
     #[test]

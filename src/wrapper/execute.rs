@@ -573,7 +573,6 @@ impl Job<'_> {
         }
         let started = SystemTime::now();
         let permit = jobserver::acquire(self.settings, self.args);
-        debug!("rustc start");
         let rustc_started = Instant::now();
         let output = if self.explicit_process_env {
             run_teed_in(
@@ -589,7 +588,6 @@ impl Job<'_> {
             run_teed_permitted(self.program, &run_args, &[], Some(&permit))
         };
         let compile_ms = rustc_started.elapsed().as_millis() as u64;
-        debug!("rustc end");
         drop(permit);
         let output = match output {
             Ok(output) => output,
@@ -1423,12 +1421,24 @@ fn run_teed_command(
     stderr_mode: StderrMode,
     on_rmeta: Option<RmetaCallback>,
 ) -> Result<TeedOutput> {
-    let mut child = cmd
+    if permit.is_some() {
+        debug!("rustc start");
+    }
+    let mut child = match cmd
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("spawn {}", program.display()))?;
+        .with_context(|| format!("spawn {}", program.display()))
+    {
+        Ok(child) => child,
+        Err(err) => {
+            if permit.is_some() {
+                debug!("rustc end");
+            }
+            return Err(err);
+        }
+    };
     let stdout = child.stdout.take().context("stdout")?;
     let stderr = child.stderr.take().context("stderr")?;
     let capture_mode = matches!(stderr_mode, StderrMode::CaptureRustcJson(_));
@@ -1443,7 +1453,11 @@ fn run_teed_command(
     if let Some(p) = permit {
         p.started(child.id());
     }
-    let status = child.wait()?;
+    let status = child.wait();
+    if permit.is_some() {
+        debug!("rustc end");
+    }
+    let status = status?;
     if let Some(p) = permit {
         p.finished(&child);
     }

@@ -242,7 +242,14 @@ fn run_command_permitted(
         if let Some(p) = permit {
             p.started(child.id());
         }
-        let status = child.wait()?;
+        if permit.is_some() {
+            tracing::debug!("rustc start");
+        }
+        let status = child.wait();
+        if permit.is_some() {
+            tracing::debug!("rustc end");
+        }
+        let status = status?;
         if let Some(p) = permit {
             p.finished(&child);
         }
@@ -295,10 +302,7 @@ pub fn run(argv: &[OsString]) -> i32 {
         Some(code) => code,
         None => {
             let permit = jobserver::acquire(&settings, args);
-            tracing::debug!("rustc start");
-            let code = run_permitted(program, args, Some(&permit));
-            tracing::debug!("rustc end");
-            code
+            run_permitted(program, args, Some(&permit))
         }
     };
     if code == 0
@@ -379,8 +383,7 @@ fn run_recorded_with_mode(
         Some(code) => code,
         None => {
             let permit = jobserver::acquire(settings, args);
-            tracing::debug!("rustc start");
-            let code = run_permitted_in(
+            run_permitted_in(
                 program,
                 args,
                 cwd,
@@ -388,9 +391,7 @@ fn run_recorded_with_mode(
                 Some(&permit),
                 stderr_mode,
                 on_rmeta,
-            );
-            tracing::debug!("rustc end");
-            code
+            )
         }
     }
 }

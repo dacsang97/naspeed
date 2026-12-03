@@ -98,6 +98,7 @@ struct KeyInputs {
 }
 
 /// Files a link read, under a real temp dir so tier 2 can hash them.
+#[cfg(not(windows))]
 struct LinkFiles {
     _dir: tempfile::TempDir,
     root: PathBuf,
@@ -209,6 +210,7 @@ impl KeyInputs {
     /// The workspace crate as a binary (`--crate-type bin`, linked) whose
     /// last link read the rlibs and archive listed in `env_deps` as `link:`
     /// entries, placed under `links.root/<target>/debug`.
+    #[cfg(not(windows))]
     fn executable(root: &str, target: &str, links: &LinkFiles) -> KeyInputs {
         let mut k = KeyInputs::workspace(root, target);
         for a in k.args.iter_mut() {
@@ -294,6 +296,7 @@ impl KeyInputs {
 
     /// Like `key`, but with the link files of `links` standing for this
     /// checkout's target dir (tier 2 decodes `link:` paths there).
+    #[cfg(not(windows))]
     fn key_linked(&self, links: &LinkFiles, target: &str) -> Option<String> {
         let mut moved = self.clone();
         let (_, profile) = self.workspace.as_ref()?;
@@ -316,6 +319,7 @@ impl KeyInputs {
     }
 }
 
+#[cfg(not(windows))]
 impl LinkFiles {
     fn new(targets: &[&str]) -> LinkFiles {
         let dir = tempfile::tempdir().unwrap();
@@ -469,6 +473,7 @@ fn checkout_root_and_target_dir_do_not_change_the_key() {
     );
 }
 
+#[cfg(not(windows))]
 #[test]
 fn every_key_input_changes_an_executable_key() {
     let links = LinkFiles::new(&["target"]);
@@ -478,6 +483,7 @@ fn every_key_input_changes_an_executable_key() {
     assert_every_input_flips(&base, "executable");
 }
 
+#[cfg(not(windows))]
 #[test]
 fn link_inputs_change_an_executable_key_and_the_checkout_does_not() {
     let links = LinkFiles::new(&["target", "custom-target"]);

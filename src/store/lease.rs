@@ -29,6 +29,13 @@ use super::{Store, now_secs};
 
 /// Suffix identifying lease files under `leases/<key>/`.
 pub const LEASE_EXT: &str = "lease";
+/// Unlocked sidecar metadata file for a lease (on Windows, mandatory locking
+/// blocks reading/writing the locked `.lease` file from another handle).
+const INFO_EXT: &str = "info";
+
+fn info_path(lease_file: &Path) -> PathBuf {
+    lease_file.with_extension(INFO_EXT)
+}
 
 /// Why the holder is referencing the action: for debugging only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +78,7 @@ impl Lease {
     pub fn release(mut self) {
         self.lock.take();
         let _ = crate::platform::remove_file(&self.file);
+        let _ = crate::platform::remove_file(info_path(&self.file));
     }
 }
 
@@ -78,6 +86,7 @@ impl Drop for Lease {
     fn drop(&mut self) {
         self.lock.take();
         let _ = crate::platform::remove_file(&self.file);
+        let _ = crate::platform::remove_file(info_path(&self.file));
     }
 }
 
@@ -97,7 +106,6 @@ pub fn acquire(store: &Store, key: &str, purpose: Purpose, guards: &[String]) ->
     let dir = store.lease_dir(key);
     fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let file = dir.join(format!("{}.{}", new_id(), LEASE_EXT));
-    let lock = super::key_lock::lock(&file, Mode::Exclusive)?;
     let info = LeaseInfo {
         pid: std::process::id(),
         created: now_secs(),
@@ -105,8 +113,9 @@ pub fn acquire(store: &Store, key: &str, purpose: Purpose, guards: &[String]) ->
         guards: guards.to_vec(),
     };
     if let Ok(bytes) = serde_json::to_vec(&info) {
-        let _ = fs::write(&file, bytes);
+        let _ = fs::write(info_path(&file), &bytes);
     }
+    let lock = super::key_lock::lock(&file, Mode::Exclusive)?;
     Ok(Lease {
         file,
         lock: Some(lock),
@@ -153,7 +162,8 @@ pub fn active(store: &Store, grace: Duration) -> Vec<(String, PathBuf, Option<Le
             if !file_live(&path, grace) {
                 continue;
             }
-            let info = fs::read(&path)
+            let info = fs::read(info_path(&path))
+                .or_else(|_| fs::read(&path))
                 .ok()
                 .and_then(|b| serde_json::from_slice::<LeaseInfo>(&b).ok());
             out.push((
@@ -208,10 +218,15 @@ pub fn sweep_dead(store: &Store, grace: Duration, dry_run: bool) -> usize {
         };
         let mut has_live = false;
         let mut write_lock = None;
+        let mut orphan_infos = Vec::new();
         for e in entries.flatten() {
             let path = e.path();
             if path.file_name().and_then(|n| n.to_str()) == Some("write.lock") {
                 write_lock = Some(path);
+                continue;
+            }
+            if path.extension().and_then(|x| x.to_str()) == Some(INFO_EXT) {
+                orphan_infos.push(path);
                 continue;
             }
             if path.extension().and_then(|x| x.to_str()) != Some(LEASE_EXT) {
@@ -225,9 +240,13 @@ pub fn sweep_dead(store: &Store, grace: Duration, dry_run: bool) -> usize {
             removed += 1;
             if !dry_run {
                 let _ = crate::platform::remove_file(&path);
+                let _ = crate::platform::remove_file(info_path(&path));
             }
         }
         if !has_live && !dry_run {
+            for info in orphan_infos {
+                let _ = crate::platform::remove_file(&info);
+            }
             let can_remove_dir = match write_lock {
                 Some(lock_path) => {
                     if !file_live(&lock_path, grace) {

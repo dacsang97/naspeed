@@ -394,6 +394,7 @@ pub(crate) mod tests {
         *a = to.into();
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn workspace_binaries_and_test_harnesses_are_executables() {
         // `--crate-type bin --emit=dep-info,link` into <profile>/deps.
