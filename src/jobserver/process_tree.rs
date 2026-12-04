@@ -115,9 +115,11 @@ mod imp {
     /// costs nothing on an idle machine and stays on whatever `on` says.
     /// Inherited by children, so setting it on the job's root covers its tree.
     pub fn set_background(pid: u32, _on: bool) {
-        let param = libc::sched_param { sched_priority: 0 };
-        // SAFETY: plain libc call; failure (process gone) is harmless.
+        // SAFETY: zeroed `sched_param` sets `sched_priority = 0` (and any
+        // extra POSIX sporadic-server fields on musl) and failure (process
+        // gone) is harmless.
         unsafe {
+            let param: libc::sched_param = std::mem::zeroed();
             libc::sched_setscheduler(pid as libc::pid_t, libc::SCHED_IDLE, &param);
         }
     }
@@ -173,7 +175,7 @@ pub fn lower_child_priority(cmd: &mut std::process::Command) {
                 libc::setpriority(libc::PRIO_PROCESS, 0, 15);
                 #[cfg(target_os = "linux")]
                 {
-                    let param = libc::sched_param { sched_priority: 0 };
+                    let param: libc::sched_param = std::mem::zeroed();
                     libc::sched_setscheduler(0, libc::SCHED_IDLE, &param);
                 }
                 Ok(())
