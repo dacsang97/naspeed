@@ -254,13 +254,21 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        let lines: Vec<String> = rx
-            .try_iter()
-            .filter_map(|event| match event {
-                DevEvent::Log(line) => Some(line.raw),
-                _ => None,
-            })
-            .collect();
+        // Readers are not joined on exit (see `drain_readers`), so their
+        // lines can arrive after `try_wait` reports the exit.
+        let mut lines: Vec<String> = Vec::new();
+        while lines.len() < 2 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(DevEvent::Log(line)) => lines.push(line.raw),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        lines.extend(rx.try_iter().filter_map(|event| match event {
+            DevEvent::Log(line) => Some(line.raw),
+            _ => None,
+        }));
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert_eq!(lines[0].len(), 65_536 + "…[truncated]".len());
         assert!(lines[0].ends_with("…[truncated]"));
