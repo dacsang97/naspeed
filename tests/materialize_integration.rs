@@ -25,13 +25,25 @@ fn second_target_dir_hits_and_stays_fresh() {
     );
 
     sb.run("t2", &["build"]);
-    let (h2, m2) = sb.usage();
+    let (h2, _) = sb.usage();
     let new_hits = h2.len();
-    let new_misses = m2.len() - m1.len();
-    let rate = new_hits as f64 / (new_hits + new_misses) as f64;
+    let new_misses = &sb.missed_crates()[m1.len()..];
+    // Windows does not cache build-script runs: lz4-sys recompiles C in the
+    // second target dir, and the executable linked against that crate is
+    // keyed on it, so those two miss there. Nothing else may.
+    let tolerated: &[&str] = if cfg!(windows) {
+        &["lz4_sys", "sample_app"]
+    } else {
+        &[]
+    };
+    let other = new_misses
+        .iter()
+        .filter(|m| !tolerated.contains(&m.as_str()))
+        .count();
+    let rate = new_hits as f64 / (new_hits + other) as f64;
     assert!(
         rate >= 0.95,
-        "hit rate {rate} ({new_hits} hits, {new_misses} misses)"
+        "hit rate {rate} ({new_hits} hits, {other} misses beyond {tolerated:?}: {new_misses:?})"
     );
 
     // Third build: cargo must consider every unit fresh.
