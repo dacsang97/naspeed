@@ -13,7 +13,11 @@
 //!   in both binaries (different lengths: inconclusive);
 //! - on Mach-O, `LC_UUID` and the ad-hoc code signature, which ld64 derives
 //!   from the bytes above. Both are zeroed in the two copies before
-//!   comparing; everything else must match.
+//!   comparing; everything else must match;
+//! - on PE (link.exe), the COFF and debug-directory timestamps, the header
+//!   checksum and the PDB GUID and age in the CodeView record, which change
+//!   on every link. rustc names the PDB by file name only
+//!   (`/PDBALTPATH:%_PDB%`), so no out-dir path is involved.
 //!
 //! A cached binary that does not contain this profile dir was linked in
 //! another target dir: its debug map names that dir, so a difference is
@@ -110,6 +114,8 @@ fn compare(fresh: Vec<u8>, cached: Vec<u8>, paths: &Paths, stem: &str, exe: &str
     }
     mask_macho(&mut fresh);
     mask_macho(&mut cached);
+    mask_pe(&mut fresh);
+    mask_pe(&mut cached);
     if fresh == cached {
         Verdict::Same { compared: 1 }
     } else if contains(&fresh, &bytes(paths.profile_dir))
@@ -250,6 +256,64 @@ fn mask_macho(bytes: &mut [u8]) {
     }
 }
 
+fn read_u16(bytes: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
+}
+
+const IMAGE_DEBUG_TYPE_CODEVIEW: u32 = 2;
+
+/// Zero what `link.exe` derives from the clock or a fresh GUID on every
+/// link of a PE image: the COFF and debug-directory timestamps, the optional
+/// header checksum, and the CodeView record's PDB GUID and age. The PDB file
+/// name after them must still match. Other formats are left as they are.
+fn mask_pe(bytes: &mut [u8]) {
+    mask_pe_inner(bytes);
+}
+
+fn mask_pe_inner(bytes: &mut [u8]) -> Option<()> {
+    if bytes.get(..2)? != b"MZ" {
+        return None;
+    }
+    let pe = read_u32(bytes, 0x3c)? as usize;
+    if bytes.get(pe..pe + 4)? != b"PE\0\0" {
+        return None;
+    }
+    let coff = pe + 4;
+    let sections = read_u16(bytes, coff + 2)? as usize;
+    let optional_size = read_u16(bytes, coff + 16)? as usize;
+    let opt = coff + 20;
+    let data_dirs = match read_u16(bytes, opt)? {
+        0x20b => opt + 112,
+        0x10b => opt + 96,
+        _ => return None,
+    };
+    bytes.get_mut(coff + 4..coff + 8)?.fill(0);
+    bytes.get_mut(opt + 64..opt + 68)?.fill(0);
+    let debug_rva = read_u32(bytes, data_dirs + 6 * 8)? as usize;
+    let debug_size = read_u32(bytes, data_dirs + 6 * 8 + 4)? as usize;
+    let table = opt + optional_size;
+    let debug = (0..sections).find_map(|i| {
+        let s = table + i * 40;
+        let virtual_size = read_u32(bytes, s + 8)? as usize;
+        let address = read_u32(bytes, s + 12)? as usize;
+        let raw_size = read_u32(bytes, s + 16)? as usize;
+        let raw = read_u32(bytes, s + 20)? as usize;
+        (address <= debug_rva && debug_rva < address + virtual_size.max(raw_size))
+            .then(|| raw + debug_rva - address)
+    })?;
+    for i in 0..debug_size / 28 {
+        let entry = debug + i * 28;
+        bytes.get_mut(entry + 4..entry + 8)?.fill(0);
+        let data = read_u32(bytes, entry + 24)? as usize;
+        if read_u32(bytes, entry + 12)? == IMAGE_DEBUG_TYPE_CODEVIEW
+            && bytes.get(data..data + 4)? == b"RSDS"
+        {
+            bytes.get_mut(data + 4..data + 24)?.fill(0);
+        }
+    }
+    Some(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,5 +407,50 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// A minimal PE32+: one section holding the debug directory (one
+    /// CodeView entry) and its RSDS record.
+    fn pe(stamp: u8, guid: u8, pdb: &str) -> Vec<u8> {
+        let mut b = vec![0u8; 0x400];
+        b[..2].copy_from_slice(b"MZ");
+        b[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        b[0x40..0x44].copy_from_slice(b"PE\0\0");
+        let coff = 0x44;
+        b[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes());
+        b[coff + 4..coff + 8].fill(stamp);
+        b[coff + 16..coff + 18].copy_from_slice(&240u16.to_le_bytes());
+        let opt = coff + 20;
+        b[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        b[opt + 64..opt + 68].fill(stamp);
+        let debug_dir = opt + 112 + 6 * 8;
+        b[debug_dir..debug_dir + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+        b[debug_dir + 4..debug_dir + 8].copy_from_slice(&28u32.to_le_bytes());
+        let section = opt + 240;
+        b[section + 8..section + 12].copy_from_slice(&0x100u32.to_le_bytes());
+        b[section + 12..section + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        b[section + 16..section + 20].copy_from_slice(&0x100u32.to_le_bytes());
+        b[section + 20..section + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        let entry = 0x200;
+        b[entry + 4..entry + 8].fill(stamp);
+        b[entry + 12..entry + 16].copy_from_slice(&IMAGE_DEBUG_TYPE_CODEVIEW.to_le_bytes());
+        b[entry + 24..entry + 28].copy_from_slice(&0x220u32.to_le_bytes());
+        b[0x220..0x224].copy_from_slice(b"RSDS");
+        b[0x224..0x238].fill(guid);
+        b[0x238..0x238 + pdb.len()].copy_from_slice(pdb.as_bytes());
+        b
+    }
+
+    #[test]
+    fn pe_links_differ_only_in_stamps_and_pdb_guid() {
+        let (mut a, mut b) = (pe(1, 7, "app.pdb"), pe(2, 9, "app.pdb"));
+        assert_ne!(a, b);
+        mask_pe(&mut a);
+        mask_pe(&mut b);
+        assert_eq!(a, b);
+        let (mut c, mut d) = (pe(1, 7, "app.pdb"), pe(1, 7, "other.pdb"));
+        mask_pe(&mut c);
+        mask_pe(&mut d);
+        assert_ne!(c, d, "the PDB name still counts");
     }
 }

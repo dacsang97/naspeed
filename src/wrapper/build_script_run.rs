@@ -35,7 +35,7 @@ use anyhow::{Context, Result, bail};
 use tracing::{info, warn};
 
 use super::cache_key::{Contents, FsContents, TracedHasher};
-use super::cacheability::source_root;
+use super::cacheability::{SourceKind, source_root};
 use super::execute::run_teed;
 use super::key_inputs::{self, KeyField, KeyRecord};
 use super::{Env, current_env, exit_code, extern_identity, toolchain_fingerprint};
@@ -52,6 +52,11 @@ use crate::store::{
 pub const KEY_VERSION: &str = "naspeed-build-script-v2";
 pub const REAL_SUFFIX: &str = ".naspeed-real";
 const LAUNCHER_MARKER: &str = "# naspeed build-script launcher";
+/// Ends the trailer of a Windows launcher (`launcher/build_script_launcher.rs`).
+const LAUNCHER_MAGIC: &[u8; 16] = b"NASPEED-LAUNCH01";
+/// Manifest input that keys a workspace run by the raw package dir: some
+/// output stored as raw bytes names it, so only this checkout may restore it.
+const CHECKOUT_INPUT: &str = "checkout";
 
 /// Host tools whose identity changes what C-building scripts produce.
 const HOST_TOOLS: &[&str] = &[
@@ -137,11 +142,20 @@ fn keep_env(name: &str) -> bool {
     KEPT_ENV.contains(&name) || KEPT_ENV_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
+#[cfg(not(windows))]
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// Where the real build-script binary moves: `<binary>.naspeed-real`, or
+/// `<stem>.naspeed-real.exe` on Windows, which runs `.exe` files only.
 pub fn real_path(binary: &Path) -> PathBuf {
+    if cfg!(windows) {
+        let mut name = binary.file_stem().unwrap_or_default().to_os_string();
+        name.push(REAL_SUFFIX);
+        name.push(".exe");
+        return binary.with_file_name(name);
+    }
     let mut name = binary.file_name().unwrap_or_default().to_os_string();
     name.push(REAL_SUFFIX);
     binary.with_file_name(name)
@@ -154,6 +168,7 @@ fn naspeed_exe() -> PathBuf {
 }
 
 /// Move the real build-script binary aside and put the launcher in place.
+#[cfg(not(windows))]
 pub fn install_launcher(binary: &Path, binary_hash: &str) -> Result<()> {
     let real = real_path(binary);
     std::fs::rename(binary, &real).with_context(|| format!("rename {}", binary.display()))?;
@@ -170,9 +185,38 @@ pub fn install_launcher(binary: &Path, binary_hash: &str) -> Result<()> {
     Ok(())
 }
 
+/// Move the real build-script binary aside and put the launcher in place:
+/// the embedded launcher executable plus a trailer naming naspeed, the real
+/// binary and its hash (format in `launcher/build_script_launcher.rs`).
+#[cfg(windows)]
+pub fn install_launcher(binary: &Path, binary_hash: &str) -> Result<()> {
+    static LAUNCHER: &[u8] = include_bytes!(env!("NASPEED_BUILD_SCRIPT_LAUNCHER"));
+    if LAUNCHER.is_empty() {
+        bail!("naspeed was built without the build-script launcher");
+    }
+    let real = real_path(binary);
+    let naspeed = naspeed_exe();
+    let (Some(n), Some(r)) = (naspeed.to_str(), real.to_str()) else {
+        bail!("non-UTF-8 path");
+    };
+    let payload = format!("{n}\n{r}\n{binary_hash}");
+    let mut bytes = Vec::with_capacity(LAUNCHER.len() + payload.len() + 24);
+    bytes.extend_from_slice(LAUNCHER);
+    bytes.extend_from_slice(payload.as_bytes());
+    bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(LAUNCHER_MAGIC);
+    std::fs::rename(binary, &real).with_context(|| format!("rename {}", binary.display()))?;
+    std::fs::write(binary, bytes)?;
+    let _ = extern_identity::mark_placed(binary);
+    Ok(())
+}
+
 pub fn is_launcher(path: &Path) -> bool {
     std::fs::read(path)
-        .map(|b| b.len() < 4096 && String::from_utf8_lossy(&b).contains(LAUNCHER_MARKER))
+        .map(|b| {
+            b.ends_with(LAUNCHER_MAGIC)
+                || (b.len() < 4096 && String::from_utf8_lossy(&b).contains(LAUNCHER_MARKER))
+        })
         .unwrap_or(false)
 }
 
@@ -206,6 +250,10 @@ struct Run<'a> {
     env: Env,
     manifest_dir: PathBuf,
     source_root: PathBuf,
+    /// A workspace package: its sources are not hashed in tier 1, so every
+    /// declared file counts in tier 2, and only runs that declared some are
+    /// stored.
+    local: bool,
     profile_dir: PathBuf,
     out_dir: PathBuf,
     store: Store,
@@ -246,11 +294,14 @@ fn xcode_select_mtime() -> u128 {
 
 fn host_tools_memoised(env: &Env, memo_dir: &Path) -> (String, Vec<(String, String)>) {
     let mut key_h = blake3::Hasher::new();
-    key_h.update(b"host-tools-v1\0");
-    for var in ["CC", "PATH", "DEVELOPER_DIR", "SDKROOT"] {
+    key_h.update(b"host-tools-v2\0");
+    for var in ["CC", "PATH", "DEVELOPER_DIR", "SDKROOT"]
+        .iter()
+        .chain(MSVC_ENV)
+    {
         key_h.update(var.as_bytes());
         key_h.update(b"=");
-        if let Some(v) = env.get(var) {
+        if let Some(v) = env.get(*var) {
             key_h.update(v.as_bytes());
         }
         key_h.update(b"\0");
@@ -293,9 +344,10 @@ fn host_tools_memoised(env: &Env, memo_dir: &Path) -> (String, Vec<(String, Stri
 }
 
 fn tool_identity(name: &str, env: &Env) -> String {
+    let names = [name.to_owned(), crate::platform::exe_name(name)];
     let Some(path) = env.get("PATH").and_then(|p| {
         std::env::split_paths(p)
-            .map(|d| d.join(name))
+            .flat_map(|d| names.iter().map(move |n| d.join(n)))
             .find(|c| c.is_file())
     }) else {
         return "-".into();
@@ -312,13 +364,82 @@ fn tool_identity(name: &str, env: &Env) -> String {
 
 fn cc_version(env: &Env) -> String {
     let cc = env.get("CC").cloned().unwrap_or_else(|| "cc".into());
-    Command::new(cc)
+    let version = Command::new(cc)
         .arg("--version")
         .env_clear()
         .envs(env)
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if cfg!(windows) {
+        format!("{version}\n{}", msvc_identity(env))
+    } else {
+        version
+    }
+}
+
+/// Variables a Developer Command Prompt sets; the `cc` crate prefers them
+/// over its own Visual Studio lookup. Keys are upper case on Windows.
+const MSVC_ENV: &[&str] = &[
+    "INCLUDE",
+    "LIB",
+    "LIBPATH",
+    "VCINSTALLDIR",
+    "VCTOOLSINSTALLDIR",
+    "VCTOOLSVERSION",
+    "WINDOWSSDKDIR",
+    "WINDOWSSDKVERSION",
+    "VSCMD_ARG_TGT_ARCH",
+];
+
+/// The C toolchain the `cc` crate finds on Windows without `CC`: `cl.exe`
+/// from a Visual Studio install, not from `PATH`. Covers each install
+/// `vswhere` reports with its default MSVC toolset version, the installed
+/// Windows SDK versions and the developer-prompt variables.
+fn msvc_identity(env: &Env) -> String {
+    let mut parts: Vec<String> = MSVC_ENV
+        .iter()
+        .map(|v| format!("{v}={}", env.get(*v).map_or("", String::as_str)))
+        .collect();
+    let Some(program_files) = env.get("PROGRAMFILES(X86)").map(PathBuf::from) else {
+        return parts.join("\n");
+    };
+    let vswhere = program_files.join(r"Microsoft Visual Studio\Installer\vswhere.exe");
+    let installs = Command::new(&vswhere)
+        .args([
+            "-all",
+            "-products",
+            "*",
+            "-format",
+            "value",
+            "-property",
+            "installationPath",
+        ])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let mut installs: Vec<&str> = installs
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    installs.sort();
+    for install in installs {
+        let toolset = std::fs::read_to_string(
+            Path::new(install).join(r"VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt"),
+        )
+        .unwrap_or_default();
+        parts.push(format!("vs={install} toolset={}", toolset.trim()));
+    }
+    let mut sdks: Vec<String> = std::fs::read_dir(program_files.join(r"Windows Kits\10\Lib"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    sdks.sort();
+    parts.push(format!("sdks={}", sdks.join(",")));
+    parts.join("\n")
 }
 
 /// `rerun-if-env-changed` names and `rerun-if-changed` paths from the
@@ -468,8 +589,15 @@ impl<'a> Run<'a> {
             .get("CARGO_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(cargo_home);
-        let (source_kind, source_root) =
-            source_root(&manifest_dir.join("Cargo.toml"), &cargo_home)?;
+        // A workspace package (no registry/git checkout) is mutable: its run
+        // is keyed by what the script declared (see `store_run`), with the
+        // package dir as the workspace placeholder so other checkouts share.
+        let (source_kind, source_root) = source_root(&manifest_dir.join("Cargo.toml"), &cargo_home)
+            .unwrap_or((SourceKind::Local, manifest_dir.clone()));
+        let local = source_kind == SourceKind::Local;
+        if local && !settings.workspace_cache {
+            return None;
+        }
         let profile_dir = crate::target_layout::build_script_run_profile(&out_dir)?.to_path_buf();
         let store_root = volume_root::store_for(&out_dir, &settings.stores)?;
         let store = Store::open(&store_root, settings.cow_mode).ok()?;
@@ -481,7 +609,10 @@ impl<'a> Run<'a> {
         )
         .inspect_err(|e| warn!("build script toolchain: {e:#}"))
         .ok()?;
-        let placeholders = Placeholders::new(&profile_dir, &cargo_home);
+        let mut placeholders = Placeholders::new(&profile_dir, &cargo_home);
+        if local {
+            placeholders = placeholders.with_workspace(&manifest_dir);
+        }
         let memo = store.memo_dir();
         let contents = FsContents {
             memo_dir: Some(&memo),
@@ -493,10 +624,14 @@ impl<'a> Run<'a> {
         h.field("binary", binary_hash);
         h.field("rustc", &toolchain.version_verbose);
         h.field("driver", &toolchain.driver_hash);
-        h.field(
-            "source",
-            &contents.source_tree(&source_root, &source_kind).ok()?,
-        );
+        if local {
+            h.field("source", "local");
+        } else {
+            h.field(
+                "source",
+                &contents.source_tree(&source_root, &source_kind).ok()?,
+            );
+        }
         let (cc, tools) = host_tools_memoised(&env, &memo);
         h.field("cc", &cc);
         for (tool, id) in &tools {
@@ -545,6 +680,7 @@ impl<'a> Run<'a> {
             env,
             manifest_dir,
             source_root,
+            local,
             profile_dir,
             out_dir,
             store,
@@ -578,16 +714,20 @@ impl<'a> Run<'a> {
             if let Some(name) = input.strip_prefix("env:") {
                 let value = self.env.get(name).map(|v| self.placeholders.encode(v));
                 h.field(input, value.as_deref().unwrap_or("\0unset"));
+            } else if input == CHECKOUT_INPUT {
+                h.field(input, &self.manifest_dir.to_string_lossy());
             } else if let Some(path) = input.strip_prefix("file:") {
                 // Skip paths inside `OUT_DIR` / profile dir (generated by the
-                // script itself; absent before restore) and paths inside the
+                // script itself; absent before restore) and paths inside an
                 // immutable registry/git `source_root` (already hashed in tier1).
                 if path.starts_with(PROFILE_TOKEN) {
                     continue;
                 }
                 let decoded = self.placeholders.decode(path);
                 let full = self.manifest_dir.join(&decoded);
-                if full.starts_with(&self.profile_dir) || full.starts_with(&self.source_root) {
+                if full.starts_with(&self.profile_dir)
+                    || (!self.local && full.starts_with(&self.source_root))
+                {
                     continue;
                 }
                 let content = if full.is_dir() {
@@ -798,13 +938,19 @@ impl<'a> Run<'a> {
     }
 
     fn store_run(&self, stdout: &str, stderr: &str, run_ms: u64) -> Result<String> {
-        let inputs = rerun_inputs(stdout)
+        let mut inputs = rerun_inputs(stdout)
             .into_iter()
             .map(|i| match i.strip_prefix("file:") {
                 Some(p) => format!("file:{}", self.placeholders.encode(p)),
                 None => i,
             })
             .collect::<Vec<_>>();
+        if self.local && !inputs.iter().any(|i| i.starts_with("file:")) {
+            // Without `rerun-if-changed`, cargo reruns the script when any
+            // file of the package changes; nothing short of the whole
+            // package would key the run.
+            bail!("workspace build script declared no rerun-if-changed");
+        }
         let mut entry = Entry {
             version: ENTRY_VERSION,
             key: String::new(),
@@ -826,6 +972,9 @@ impl<'a> Run<'a> {
         };
         self.store.ensure_room(self.min_free_disk_pct)?;
         self.snapshot(&self.out_dir, &mut entry)?;
+        if self.local && self.raw_output_names_package(&entry)? {
+            inputs.push(CHECKOUT_INPUT.to_owned());
+        }
         let uncovered = uncovered_refs(&entry, stdout, &self.out_dir);
         if !uncovered.is_empty() {
             // The script advertised files that are not in the tree we just
@@ -859,6 +1008,32 @@ impl<'a> Run<'a> {
             compile_ms: run_ms,
         });
         Ok(key)
+    }
+
+    /// Whether an output stored as raw bytes (not rewritten text) names the
+    /// package dir, as given, canonical, or escaped (`\\` per backslash).
+    fn raw_output_names_package(&self, entry: &Entry) -> Result<bool> {
+        let mut needles: Vec<String> = Vec::new();
+        let canonical = crate::platform::canonicalize(&self.manifest_dir).ok();
+        for dir in std::iter::once(self.manifest_dir.as_path()).chain(canonical.as_deref()) {
+            let raw = dir.to_string_lossy().into_owned();
+            let escaped = raw.replace('\\', "\\\\");
+            for needle in [raw, escaped] {
+                if !needles.contains(&needle) {
+                    needles.push(needle);
+                }
+            }
+        }
+        for output in &entry.outputs {
+            let bytes = std::fs::read(self.store.object_path(&output.object))?;
+            if needles
+                .iter()
+                .any(|n| super::check_mode::contains(&bytes, n.as_bytes()))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn snapshot(&self, dir: &Path, entry: &mut Entry) -> Result<()> {
@@ -961,6 +1136,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn launcher_replaces_binary_and_points_at_real() {
         let dir = tempfile::tempdir().unwrap();
@@ -972,6 +1148,30 @@ mod tests {
         let script = std::fs::read_to_string(&bin).unwrap();
         assert!(script.contains("__build-script"));
         assert!(script.contains(&*real_path(&bin).to_string_lossy()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_launcher_is_an_exe_whose_trailer_points_at_real() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("build_script_build-0123456789abcdef.exe");
+        std::fs::write(&bin, b"MZ real").unwrap();
+        install_launcher(&bin, "abc").unwrap();
+        let real = real_path(&bin);
+        assert_eq!(
+            real.file_name().unwrap(),
+            "build_script_build-0123456789abcdef.naspeed-real.exe"
+        );
+        assert_eq!(std::fs::read(&real).unwrap(), b"MZ real");
+        assert!(is_launcher(&bin));
+        let bytes = std::fs::read(&bin).unwrap();
+        assert!(bytes.starts_with(b"MZ"), "a PE executable");
+        let end = bytes.len() - LAUNCHER_MAGIC.len();
+        let len = u64::from_le_bytes(bytes[end - 8..end].try_into().unwrap()) as usize;
+        let payload = std::str::from_utf8(&bytes[end - 8 - len..end - 8]).unwrap();
+        let parts: Vec<&str> = payload.split('\n').collect();
+        assert_eq!(parts[1], real.to_str().unwrap());
+        assert_eq!(parts[2], "abc");
     }
 
     #[test]

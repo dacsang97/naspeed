@@ -69,10 +69,6 @@ fn is_binary(name: &str) -> bool {
 const APP_OUTPUT: &str = r#"{"text":"hello","count":3} 42 lz4=true"#;
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "lz4-sys's build script recompiles C per target dir on Windows (build-script runs are not cached there), so lz4_sys and what links it differ"
-)]
 fn binary_hits_in_another_target_dir_and_runs() {
     let sb = Sandbox::new("exe-hit");
     sb.run("t1", &["build"]);
@@ -172,10 +168,6 @@ fn edits_relink_replace_the_entry_and_failed_links_are_not_stored() {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "lz4-sys's build script recompiles C per target dir on Windows (build-script runs are not cached there), so lz4_sys and what links it differ"
-)]
 fn test_harnesses_hit_unless_they_bake_in_a_checkout_path() {
     let sb = Sandbox::new("exe-test");
     let tests = sb.workspace.join("tests");
@@ -220,10 +212,6 @@ fn test_harnesses_hit_unless_they_bake_in_a_checkout_path() {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "lz4-sys's build script recompiles C per target dir on Windows (build-script runs are not cached there), so lz4_sys and what links it differ"
-)]
 fn setting_explain_and_check_mode_cover_executables() {
     let sb = Sandbox::new("exe-check");
     let out = sb

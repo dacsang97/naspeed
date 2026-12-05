@@ -17,11 +17,14 @@ pub fn hash_dir(root: &Path, skip: &[&str]) -> io::Result<blake3::Hash> {
     Ok(hasher.finalize())
 }
 
-/// Text files up to this size are path-normalised by `hash_dir_normalized`.
-pub const TEXT_LIMIT: u64 = 1024 * 1024;
+/// Text files up to this size are path-normalised by `hash_dir_normalized`,
+/// and build-script runs store them with their paths rewritten. Generated
+/// code is often well over 1 MiB (Slint, bindgen); one limit for both keeps
+/// a restored tree hashing like the original.
+pub const TEXT_LIMIT: u64 = 64 * 1024 * 1024;
 
-/// `hash_dir`, but small UTF-8 files are hashed after `encode` (placeholder
-/// substitution). A build script's `OUT_DIR`
+/// `hash_dir`, but UTF-8 files up to `TEXT_LIMIT` are hashed after `encode`
+/// (placeholder substitution). A build script's `OUT_DIR`
 /// restored into another target dir has its pkg-config/cmake files
 /// rewritten to the new paths; this keeps its hash identical.
 pub fn hash_dir_normalized(
@@ -29,20 +32,28 @@ pub fn hash_dir_normalized(
     encode: &dyn Fn(&str) -> String,
 ) -> io::Result<blake3::Hash> {
     let mut hasher = blake3::Hasher::new();
-    let file_hash = |p: &Path| -> io::Result<blake3::Hash> {
-        let len = std::fs::metadata(p)?.len();
-        if len <= TEXT_LIMIT {
-            let bytes = std::fs::read(p)?;
-            return if let Ok(text) = std::str::from_utf8(&bytes) {
-                Ok(blake3::hash(encode(text).as_bytes()))
-            } else {
-                Ok(blake3::hash(&bytes))
-            };
-        }
-        hash_file(p)
-    };
-    hash_dir_into(root, root, &[], &mut hasher, &file_hash)?;
+    hash_dir_into(root, root, &[], &mut hasher, &|p| {
+        hash_file_normalized(p, encode)
+    })?;
     Ok(hasher.finalize())
+}
+
+/// One file as `hash_dir_normalized` hashes it: UTF-8 up to `TEXT_LIMIT`
+/// after `encode`, anything else as raw bytes.
+pub fn hash_file_normalized(
+    path: &Path,
+    encode: &dyn Fn(&str) -> String,
+) -> io::Result<blake3::Hash> {
+    let len = std::fs::metadata(path)?.len();
+    if len <= TEXT_LIMIT {
+        let bytes = std::fs::read(path)?;
+        return if let Ok(text) = std::str::from_utf8(&bytes) {
+            Ok(blake3::hash(encode(text).as_bytes()))
+        } else {
+            Ok(blake3::hash(&bytes))
+        };
+    }
+    hash_file(path)
 }
 
 /// Fast metadata-only signature of a directory tree (sorted relative paths,

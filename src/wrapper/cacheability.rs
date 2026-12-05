@@ -139,15 +139,16 @@ pub fn check(
         return Err(format!("env {var}"));
     }
     // `build_script_build`, or `build_script_<stem>` for `build = "x/main.rs"`.
-    // Local build scripts are not cached: their run would need the whole
-    // (mutable) package hashed.
+    // Workspace build scripts compile like other workspace crates (keyed by
+    // their dep-info sources); `build_script_run` decides whether a run can
+    // be cached.
     let named_build_script = inv
         .crate_name
         .as_deref()
         .is_some_and(|n| n.starts_with("build_script_"))
         && inv.crate_types == ["bin"]
         && !inv.test;
-    let build_script = named_build_script && source_kind != SourceKind::Local;
+    let build_script = named_build_script;
     if inv.emit.len() != 1 || inv.emit_kinds().any(|k| !ALLOWED_EMIT.contains(&k)) {
         return Err(format!("emit {:?}", inv.emit));
     }
@@ -494,8 +495,8 @@ pub(crate) mod tests {
             })
             .is_err()
         );
-        // Local build scripts stay uncached (their run would need the whole
-        // package hashed); registry ones are `BuildScript`, never executables.
+        // A build script is a `BuildScript` unit, never an executable: named
+        // like one but outside `<profile>/build`, it is refused.
         assert!(with_args("probe2_ta", |a| replace(a, "probe2", "build_script_build")).is_err());
         // windows-gnu targets are not cached.
         assert!(

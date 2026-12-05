@@ -4,26 +4,74 @@
 //! library, since that is what test binaries link against, even when naspeed
 //! itself is a static musl binary (then through `zig cc`). Without a usable C
 //! compiler the library is empty and `ns test` falls back to declared inputs.
+//!
+//! On windows-msvc it also builds the build-script launcher
+//! (`launcher/build_script_launcher.rs`, `no_std`, kernel32 only) with this
+//! build's rustc and hands it over as `NASPEED_BUILD_SCRIPT_LAUNCHER`.
+//! Without it (an empty file), build-script runs are not cached.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn compile(cmd: &mut Command, out: &Path) -> bool {
+const TRACER_FALLBACK: &str = "naspeed test tracer not built; ns test uses declared inputs only";
+const LAUNCHER_FALLBACK: &str =
+    "naspeed build-script launcher not built; build-script runs are not cached";
+
+fn compile(cmd: &mut Command, out: &Path, fallback: &str) -> bool {
     match cmd.status() {
         Ok(s) if s.success() && out.is_file() => true,
         Ok(s) => {
-            println!(
-                "cargo:warning=naspeed test tracer not built ({s}); ns test uses declared inputs only"
-            );
+            println!("cargo:warning={fallback} ({s})");
             false
         }
         Err(e) => {
-            println!(
-                "cargo:warning=naspeed test tracer not built ({e}); ns test uses declared inputs only"
-            );
+            println!("cargo:warning={fallback} ({e})");
             false
         }
     }
+}
+
+/// The Windows build-script launcher: a few-KB executable for the target,
+/// built by the rustc compiling naspeed, without a C runtime.
+fn build_launcher(out_dir: &Path, os: &str, env: &str, target: &str) {
+    let src = Path::new("launcher/build_script_launcher.rs");
+    println!("cargo:rerun-if-changed={}", src.display());
+    let exe = out_dir.join("naspeed_build_script_launcher.exe");
+    let _ = std::fs::remove_file(&exe);
+    let built = os == "windows" && env == "msvc" && {
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let mut cmd = Command::new(rustc);
+        cmd.args([
+            "--edition=2024",
+            "--crate-type=bin",
+            "--crate-name=naspeed_build_script_launcher",
+            "-Copt-level=z",
+            "-Cpanic=abort",
+            "-Cdebuginfo=0",
+            "-Cstrip=symbols",
+            "-Clink-arg=/NODEFAULTLIB",
+            "-Clink-arg=/ENTRY:mainCRTStartup",
+            "-Clink-arg=/SUBSYSTEM:CONSOLE",
+            "--target",
+            target,
+            "-o",
+        ])
+        .arg(&exe)
+        .arg(src);
+        if let Some(linker) = std::env::var_os("RUSTC_LINKER") {
+            let mut arg = std::ffi::OsString::from("-Clinker=");
+            arg.push(linker);
+            cmd.arg(arg);
+        }
+        compile(&mut cmd, &exe, LAUNCHER_FALLBACK)
+    };
+    if !built {
+        std::fs::write(&exe, b"").expect("write empty launcher");
+    }
+    println!(
+        "cargo:rustc-env=NASPEED_BUILD_SCRIPT_LAUNCHER={}",
+        exe.display()
+    );
 }
 
 fn main() {
@@ -67,7 +115,7 @@ fn main() {
             for a in &archs {
                 cmd.args(["-arch", a]);
             }
-            compile(cmd.arg("-o").arg(&lib).arg(src), &lib)
+            compile(cmd.arg("-o").arg(&lib).arg(src), &lib, TRACER_FALLBACK)
         }
         "linux" => {
             let triple = format!("{arch}-linux-gnu");
@@ -86,7 +134,7 @@ fn main() {
                 .arg(&lib)
                 .arg(src)
                 .arg("-ldl");
-            compile(&mut cmd, &lib)
+            compile(&mut cmd, &lib, TRACER_FALLBACK)
         }
         _ => false,
     };
@@ -94,4 +142,5 @@ fn main() {
         std::fs::write(&lib, b"").expect("write empty tracer");
     }
     println!("cargo:rustc-env=NASPEED_TRACE_LIB={}", lib.display());
+    build_launcher(&out_dir, &os, &env, &target);
 }

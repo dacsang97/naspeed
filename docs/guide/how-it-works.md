@@ -299,9 +299,13 @@ crates compile in 1 to 3 s, there was no measurable difference.
 ## Build-script runs
 
 Cargo runs build scripts itself, not through `RUSTC_WRAPPER`. After naspeed
-compiles (or restores) a registry crate's build script, it moves the binary
+compiles (or restores) a build script, it moves the binary
 aside to `<name>.naspeed-real` and puts a short shell launcher in its place.
 Cargo copies and runs the launcher, which calls `naspeed __build-script`.
+Windows runs build scripts as `.exe` files only, so there the binary moves to
+`<stem>.naspeed-real.exe` and the launcher is a small executable embedded in
+naspeed, with naspeed's path, the real binary and its hash appended after the
+executable image.
 
 The run's key covers:
 
@@ -309,7 +313,11 @@ The run's key covers:
 - the package sources;
 - the toolchain;
 - the host C toolchain (`cc --version` and the identity of `cc`, `cmake`,
-  `make` and similar tools on `PATH`);
+  `make` and similar tools on `PATH`). On Windows also MSVC, which the `cc`
+  crate finds through Visual Studio rather than `PATH`: each Visual Studio
+  install `vswhere` reports with its default MSVC toolset version, the
+  installed Windows SDK versions, and the Developer Command Prompt variables
+  (`INCLUDE`, `LIB`, `VCToolsInstallDir`, …);
 - cargo's build-script environment: `TARGET`, `PROFILE`, features,
   `CARGO_CFG_*` and `DEP_*`;
 - `CC*`, `CFLAGS*`, `PKG_CONFIG*` and `CMAKE*`;
@@ -332,6 +340,17 @@ dir. To turn this off, set `build_script_cache = false` in the config or
 A script that reads a variable or file without declaring it is not re-run by
 cargo either. Across target dirs, naspeed reuses the result just as cargo would
 within one target dir.
+
+A workspace package's sources are mutable, so its run is keyed differently:
+the package sources are not hashed in the first tier, and the run is stored
+only if the script declared at least one `rerun-if-changed` path. Cargo then
+re-runs it only when a declared path or variable changes, and those are what
+the second tier hashes. A script that declares none is re-run by cargo after
+any change in the package; naspeed runs it every time. Paths inside the
+package are stored relative to it, so another checkout or worktree restores
+the run with its own paths. The script binary is compiled like any workspace
+crate; one that holds `env!("CARGO_MANIFEST_DIR")` is keyed by that raw path
+and hits only in its own checkout.
 
 ## Machine-wide slots and memory admission
 
