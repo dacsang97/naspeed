@@ -80,6 +80,9 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Linker {
     Builtin,
+    /// `link.exe`, found by rustc in the Visual Studio install. The printed
+    /// link command names it, so `link_files` keys it in tier 2.
+    Msvc,
     Program(PathBuf),
 }
 
@@ -106,6 +109,7 @@ pub fn linker(inv: &RustcInvocation, target: &str) -> Linker {
         Some(program) => Linker::Program(PathBuf::from(program)),
         None if target.contains("emscripten") => Linker::Program("emcc".into()),
         None if target.starts_with("wasm") || target.contains("-none") => Linker::Builtin,
+        None if target.ends_with("-msvc") => Linker::Msvc,
         None => Linker::Program("cc".into()),
     }
 }
@@ -162,6 +166,7 @@ fn probe_memo_name(q: &LinkerQuery) -> String {
     field("target", q.target.as_bytes());
     match q.linker {
         Linker::Builtin => field("linker", b"\0builtin"),
+        Linker::Msvc => field("linker", b"\0msvc"),
         Linker::Program(p) => field("linker", p.as_os_str().as_encoded_bytes()),
     }
     field("cwd", q.cwd.as_os_str().as_encoded_bytes());
@@ -248,6 +253,7 @@ fn probe_uncached(q: &LinkerQuery, memo_dir: Option<&Path>) -> Result<(String, V
     let mut watched = Vec::new();
     match q.linker {
         Linker::Builtin => parts.push("builtin rust-lld".to_owned()),
+        Linker::Msvc => parts.push("msvc link.exe".to_owned()),
         Linker::Program(program) => {
             let env = probe_env(q);
             let resolved = resolve_program(program, q.cwd, &env)
@@ -586,6 +592,9 @@ pub struct LinkScope<'a> {
 /// argument that names an existing file (also inside `-Wl,a,b` lists,
 /// `--opt=file` and `-T<file>`), plus each `-l<name>` resolved in the
 /// command's `-L` dirs (every match, so a superset of what the linker took).
+/// For MSVC, `link.exe` itself (an absolute path rustc found in the Visual
+/// Studio install) and each bare `<name>.lib` resolved in the `/LIBPATH:`
+/// dirs; libraries only `LIB` finds are the SDK's, like `-lc` on Unix.
 pub fn link_files(cmd: &[String], scope: &LinkScope) -> Vec<PathBuf> {
     let own_dirs = variants(scope.out_dir);
     let skipped: Vec<PathBuf> = [Some(scope.sysroot), scope.incremental_dir]
@@ -621,20 +630,53 @@ pub fn link_files(cmd: &[String], scope: &LinkScope) -> Vec<PathBuf> {
     let mut found = BTreeSet::new();
     let mut search = Vec::new();
     let mut libs = Vec::new();
+    let mut msvc_libs = Vec::new();
+    let msvc = cmd.first().is_some_and(|program| {
+        Path::new(program)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("link.exe"))
+    });
+    if msvc {
+        let program = Path::new(&cmd[0]);
+        if keep(program) {
+            found.insert(program.to_path_buf());
+        }
+    }
     let mut args = cmd.iter().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            a if msvc && msvc_option(a, "LIBPATH").is_some() => {
+                search.extend(msvc_option(a, "LIBPATH").map(|d| scope.cwd.join(d)));
+            }
             "-L" => search.extend(args.next().map(|d| scope.cwd.join(d))),
             "-l" => libs.extend(args.next().cloned()),
             a if a.starts_with("-L") => search.push(scope.cwd.join(&a[2..])),
             a if a.starts_with("-l") => libs.push(a[2..].to_owned()),
             a => {
+                if msvc
+                    && !a.starts_with('/')
+                    && Path::new(a).is_relative()
+                    && Path::new(a)
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("lib"))
+                {
+                    msvc_libs.push(a.to_owned());
+                }
                 for candidate in candidates(a) {
                     let path = scope.cwd.join(candidate);
                     if keep(&path) {
                         found.insert(path);
                     }
                 }
+            }
+        }
+    }
+    for file in &msvc_libs {
+        for dir in &search {
+            let path = dir.join(file);
+            if keep(&path) {
+                found.insert(path);
             }
         }
     }
@@ -693,6 +735,13 @@ fn variants(path: &Path) -> Vec<PathBuf> {
 fn in_rustlib(path: &Path) -> bool {
     let names: Vec<_> = path.components().map(|c| c.as_os_str()).collect();
     names.windows(2).any(|w| w[0] == "lib" && w[1] == "rustlib")
+}
+
+/// The value of a link.exe option `/<name>:<value>` (or `-<name>:`), any case.
+fn msvc_option<'a>(arg: &'a str, name: &str) -> Option<&'a str> {
+    let rest = arg.strip_prefix(['/', '-'])?;
+    let (option, value) = rest.split_once(':')?;
+    option.eq_ignore_ascii_case(name).then_some(value)
 }
 
 /// Parts of one linker argument that may name a file.
@@ -826,8 +875,9 @@ pub fn check_link_dep(encoded: &str) -> Result<(), String> {
 /// key of, arbitrary user files such as `~/.ssh/id_ed25519`. Inputs under a
 /// placeholder root (the target dir, the workspace, `CARGO_HOME`) may have
 /// any name: linker scripts and export lists live there.
+/// `exe` is MSVC's `link.exe`, which the printed command names.
 const SHARED_ABSOLUTE_EXTENSIONS: &[&str] = &[
-    "a", "so", "dylib", "tbd", "lib", "o", "obj", "rlib", "rmeta",
+    "a", "so", "dylib", "tbd", "lib", "o", "obj", "rlib", "rmeta", "exe",
 ];
 
 /// `check_link_dep` for a manifest that came from a peer or an archive:
@@ -968,6 +1018,11 @@ mod tests {
         );
         assert_eq!(linker(&inv, "wasm32-unknown-unknown"), Linker::Builtin);
         assert_eq!(linker(&inv, "thumbv7em-none-eabihf"), Linker::Builtin);
+        assert_eq!(linker(&inv, "x86_64-pc-windows-msvc"), Linker::Msvc);
+        assert_eq!(
+            linker(&inv, "x86_64-pc-windows-gnu"),
+            Linker::Program("cc".into())
+        );
         let inv = parse(&[
             "-C".into(),
             "linker=/x/zigcc".into(),
@@ -1064,6 +1119,57 @@ mod tests {
             sysroot: &sysroot,
         };
         assert_eq!(own_objects(&cmd, &scope), vec![own_object]);
+    }
+
+    #[test]
+    fn msvc_link_files_key_link_exe_and_libpath_libraries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::platform::canonicalize(dir.path()).unwrap();
+        let deps = root.join("t/debug/deps");
+        let native = root.join("t/debug/build/z-1/out");
+        let vs = root.join("vs/bin");
+        let sysroot = root.join("toolchain");
+        let ws = root.join("ws");
+        for d in [&deps, &native, &vs, &sysroot, &ws] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let file = |p: PathBuf| {
+            std::fs::write(&p, b"x").unwrap();
+            p
+        };
+        let link_exe = file(vs.join("link.exe"));
+        let rlib = file(deps.join("liba-1.rlib"));
+        let import_lib = file(native.join("z.lib"));
+        let unused_lib = file(native.join("other.lib"));
+        let own_exe = file(deps.join("app-1.exe"));
+        let own_pdb = file(deps.join("app-1.pdb"));
+        let cmd: Vec<String> = [
+            link_exe.display().to_string(),
+            "/NOLOGO".to_owned(),
+            rlib.display().to_string(),
+            "kernel32.lib".to_owned(),
+            "z.lib".to_owned(),
+            format!("/LIBPATH:{}", native.display()),
+            "/defaultlib:msvcrt".to_owned(),
+            format!("/OUT:{}", own_exe.display()),
+            "/DEBUG".to_owned(),
+            "/PDBALTPATH:%_PDB%".to_owned(),
+        ]
+        .into();
+        let files = link_files(
+            &cmd,
+            &LinkScope {
+                cwd: &ws,
+                out_dir: &deps,
+                stem: "app-1",
+                incremental_dir: None,
+                sysroot: &sysroot,
+            },
+        );
+        let mut want = vec![link_exe, rlib, import_lib];
+        want.sort();
+        assert_eq!(files, want);
+        assert!(!files.contains(&unused_lib) && !files.contains(&own_pdb));
     }
 
     #[test]

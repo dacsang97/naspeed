@@ -184,10 +184,21 @@ pub fn check(
         if !allow.executables {
             return Err("executable_cache is off".into());
         }
-        // Windows links through link.exe / lld-link and writes `.pdb` files
-        // naming the out dir; neither is keyed here.
-        if cfg!(windows) || inv.target.as_deref().is_some_and(|t| t.contains("windows")) {
-            return Err("executables are not cached for Windows".into());
+        // windows-gnu links through gcc/ld with the same `.pdb`-free output
+        // as Unix, but its toolchains (MinGW, zig) are not probed here.
+        // windows-msvc links through link.exe, identified in tier 2, and
+        // rustc passes `/PDBALTPATH:%_PDB%`, so the binary names its `.pdb`
+        // by file name only, not by the out dir.
+        let windows = inv
+            .target
+            .as_deref()
+            .map_or(cfg!(windows), |t| t.contains("windows"));
+        let msvc = inv
+            .target
+            .as_deref()
+            .map_or(cfg!(target_env = "msvc"), |t| t.ends_with("-msvc"));
+        if windows && !msvc {
+            return Err("executables are cached for windows-msvc targets only".into());
         }
     }
     let Some(output_stem) = inv.output_stem() else {
@@ -399,6 +410,13 @@ pub(crate) mod tests {
     fn workspace_binaries_and_test_harnesses_are_executables() {
         // `--crate-type bin --emit=dep-info,link` into <profile>/deps.
         let bin = with_args("probe2_ta", |_| {}).unwrap();
+        // windows-msvc links through link.exe and is cached; windows-gnu not.
+        let msvc = with_args("probe2_ta", |a| {
+            a.push("--target".into());
+            a.push("x86_64-pc-windows-msvc".into());
+        })
+        .unwrap();
+        assert_eq!(msvc.kind, UnitKind::Executable);
         assert_eq!(bin.kind, UnitKind::Executable);
         assert_eq!(bin.source_kind, SourceKind::Local);
         assert!(bin.profile_dir.ends_with("ta/debug"));
@@ -479,7 +497,7 @@ pub(crate) mod tests {
         // Local build scripts stay uncached (their run would need the whole
         // package hashed); registry ones are `BuildScript`, never executables.
         assert!(with_args("probe2_ta", |a| replace(a, "probe2", "build_script_build")).is_err());
-        // Windows targets are not cached.
+        // windows-gnu targets are not cached.
         assert!(
             with_args("probe2_ta", |a| {
                 a.push("--target".into());

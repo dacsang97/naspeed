@@ -148,7 +148,8 @@ covered by the `OUT_DIR` hash.
 Calls that link an executable are cached as well: `--crate-type bin` (binaries
 and examples) and `--test` (unit-test and integration-test harnesses, and
 benches built as tests). `executable_cache = false` or
-`NASPEED_EXECUTABLE_CACHE=0` turns this off. Windows targets are not cached. A
+`NASPEED_EXECUTABLE_CACHE=0` turns this off. Of the Windows targets only
+`*-windows-msvc` is cached. A
 `cargo check` of a binary or test writes only an `.rmeta` and is keyed like a
 library. `ns run --lazy`, `--split-link` and clippy run their own driver in
 rustc's place, so the wrapper passes those calls through.
@@ -165,7 +166,11 @@ On top of a library's key, an executable's key covers what the link reads:
   without changing its metadata therefore still relinks. Toolchain files are
   covered by the toolchain identity, and the link's own objects are outputs.
 - **The linker and SDK.** These depend on `PATH`, `xcode-select` and
-  `DEVELOPER_DIR`, not on files a manifest could list, so they are probed. The
+  `DEVELOPER_DIR`, not on files a manifest could list, so they are probed. On
+  `*-windows-msvc`, rustc finds `link.exe` through the Visual Studio install
+  instead; the printed command names it, so the manifest records `link.exe`
+  like any other input file, plus the `.lib` files the command finds through
+  `/LIBPATH:`. The
   probe covers the linker's content and `--version`, the `ld` it drives
   (content and `-v`) and, on Apple targets, the SDK path and its
   `SDKSettings.json`. Its result is memoised in the store for up to an hour,
