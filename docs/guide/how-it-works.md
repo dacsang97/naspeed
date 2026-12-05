@@ -302,6 +302,10 @@ Cargo runs build scripts itself, not through `RUSTC_WRAPPER`. After naspeed
 compiles (or restores) a registry crate's build script, it moves the binary
 aside to `<name>.naspeed-real` and puts a short shell launcher in its place.
 Cargo copies and runs the launcher, which calls `naspeed __build-script`.
+Windows runs build scripts as `.exe` files only, so there the binary moves to
+`<stem>.naspeed-real.exe` and the launcher is a small executable embedded in
+naspeed, with naspeed's path, the real binary and its hash appended after the
+executable image.
 
 The run's key covers:
 
@@ -309,7 +313,11 @@ The run's key covers:
 - the package sources;
 - the toolchain;
 - the host C toolchain (`cc --version` and the identity of `cc`, `cmake`,
-  `make` and similar tools on `PATH`);
+  `make` and similar tools on `PATH`). On Windows also MSVC, which the `cc`
+  crate finds through Visual Studio rather than `PATH`: each Visual Studio
+  install `vswhere` reports with its default MSVC toolset version, the
+  installed Windows SDK versions, and the Developer Command Prompt variables
+  (`INCLUDE`, `LIB`, `VCToolsInstallDir`, …);
 - cargo's build-script environment: `TARGET`, `PROFILE`, features,
   `CARGO_CFG_*` and `DEP_*`;
 - `CC*`, `CFLAGS*`, `PKG_CONFIG*` and `CMAKE*`;

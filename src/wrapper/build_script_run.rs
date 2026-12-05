@@ -52,6 +52,8 @@ use crate::store::{
 pub const KEY_VERSION: &str = "naspeed-build-script-v2";
 pub const REAL_SUFFIX: &str = ".naspeed-real";
 const LAUNCHER_MARKER: &str = "# naspeed build-script launcher";
+/// Ends the trailer of a Windows launcher (`launcher/build_script_launcher.rs`).
+const LAUNCHER_MAGIC: &[u8; 16] = b"NASPEED-LAUNCH01";
 
 /// Host tools whose identity changes what C-building scripts produce.
 const HOST_TOOLS: &[&str] = &[
@@ -137,11 +139,20 @@ fn keep_env(name: &str) -> bool {
     KEPT_ENV.contains(&name) || KEPT_ENV_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
+#[cfg(not(windows))]
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// Where the real build-script binary moves: `<binary>.naspeed-real`, or
+/// `<stem>.naspeed-real.exe` on Windows, which runs `.exe` files only.
 pub fn real_path(binary: &Path) -> PathBuf {
+    if cfg!(windows) {
+        let mut name = binary.file_stem().unwrap_or_default().to_os_string();
+        name.push(REAL_SUFFIX);
+        name.push(".exe");
+        return binary.with_file_name(name);
+    }
     let mut name = binary.file_name().unwrap_or_default().to_os_string();
     name.push(REAL_SUFFIX);
     binary.with_file_name(name)
@@ -154,6 +165,7 @@ fn naspeed_exe() -> PathBuf {
 }
 
 /// Move the real build-script binary aside and put the launcher in place.
+#[cfg(not(windows))]
 pub fn install_launcher(binary: &Path, binary_hash: &str) -> Result<()> {
     let real = real_path(binary);
     std::fs::rename(binary, &real).with_context(|| format!("rename {}", binary.display()))?;
@@ -170,9 +182,38 @@ pub fn install_launcher(binary: &Path, binary_hash: &str) -> Result<()> {
     Ok(())
 }
 
+/// Move the real build-script binary aside and put the launcher in place:
+/// the embedded launcher executable plus a trailer naming naspeed, the real
+/// binary and its hash (format in `launcher/build_script_launcher.rs`).
+#[cfg(windows)]
+pub fn install_launcher(binary: &Path, binary_hash: &str) -> Result<()> {
+    static LAUNCHER: &[u8] = include_bytes!(env!("NASPEED_BUILD_SCRIPT_LAUNCHER"));
+    if LAUNCHER.is_empty() {
+        bail!("naspeed was built without the build-script launcher");
+    }
+    let real = real_path(binary);
+    let naspeed = naspeed_exe();
+    let (Some(n), Some(r)) = (naspeed.to_str(), real.to_str()) else {
+        bail!("non-UTF-8 path");
+    };
+    let payload = format!("{n}\n{r}\n{binary_hash}");
+    let mut bytes = Vec::with_capacity(LAUNCHER.len() + payload.len() + 24);
+    bytes.extend_from_slice(LAUNCHER);
+    bytes.extend_from_slice(payload.as_bytes());
+    bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(LAUNCHER_MAGIC);
+    std::fs::rename(binary, &real).with_context(|| format!("rename {}", binary.display()))?;
+    std::fs::write(binary, bytes)?;
+    let _ = extern_identity::mark_placed(binary);
+    Ok(())
+}
+
 pub fn is_launcher(path: &Path) -> bool {
     std::fs::read(path)
-        .map(|b| b.len() < 4096 && String::from_utf8_lossy(&b).contains(LAUNCHER_MARKER))
+        .map(|b| {
+            b.ends_with(LAUNCHER_MAGIC)
+                || (b.len() < 4096 && String::from_utf8_lossy(&b).contains(LAUNCHER_MARKER))
+        })
         .unwrap_or(false)
 }
 
@@ -246,11 +287,14 @@ fn xcode_select_mtime() -> u128 {
 
 fn host_tools_memoised(env: &Env, memo_dir: &Path) -> (String, Vec<(String, String)>) {
     let mut key_h = blake3::Hasher::new();
-    key_h.update(b"host-tools-v1\0");
-    for var in ["CC", "PATH", "DEVELOPER_DIR", "SDKROOT"] {
+    key_h.update(b"host-tools-v2\0");
+    for var in ["CC", "PATH", "DEVELOPER_DIR", "SDKROOT"]
+        .iter()
+        .chain(MSVC_ENV)
+    {
         key_h.update(var.as_bytes());
         key_h.update(b"=");
-        if let Some(v) = env.get(var) {
+        if let Some(v) = env.get(*var) {
             key_h.update(v.as_bytes());
         }
         key_h.update(b"\0");
@@ -293,9 +337,10 @@ fn host_tools_memoised(env: &Env, memo_dir: &Path) -> (String, Vec<(String, Stri
 }
 
 fn tool_identity(name: &str, env: &Env) -> String {
+    let names = [name.to_owned(), crate::platform::exe_name(name)];
     let Some(path) = env.get("PATH").and_then(|p| {
         std::env::split_paths(p)
-            .map(|d| d.join(name))
+            .flat_map(|d| names.iter().map(move |n| d.join(n)))
             .find(|c| c.is_file())
     }) else {
         return "-".into();
@@ -312,13 +357,82 @@ fn tool_identity(name: &str, env: &Env) -> String {
 
 fn cc_version(env: &Env) -> String {
     let cc = env.get("CC").cloned().unwrap_or_else(|| "cc".into());
-    Command::new(cc)
+    let version = Command::new(cc)
         .arg("--version")
         .env_clear()
         .envs(env)
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if cfg!(windows) {
+        format!("{version}\n{}", msvc_identity(env))
+    } else {
+        version
+    }
+}
+
+/// Variables a Developer Command Prompt sets; the `cc` crate prefers them
+/// over its own Visual Studio lookup. Keys are upper case on Windows.
+const MSVC_ENV: &[&str] = &[
+    "INCLUDE",
+    "LIB",
+    "LIBPATH",
+    "VCINSTALLDIR",
+    "VCTOOLSINSTALLDIR",
+    "VCTOOLSVERSION",
+    "WINDOWSSDKDIR",
+    "WINDOWSSDKVERSION",
+    "VSCMD_ARG_TGT_ARCH",
+];
+
+/// The C toolchain the `cc` crate finds on Windows without `CC`: `cl.exe`
+/// from a Visual Studio install, not from `PATH`. Covers each install
+/// `vswhere` reports with its default MSVC toolset version, the installed
+/// Windows SDK versions and the developer-prompt variables.
+fn msvc_identity(env: &Env) -> String {
+    let mut parts: Vec<String> = MSVC_ENV
+        .iter()
+        .map(|v| format!("{v}={}", env.get(*v).map_or("", String::as_str)))
+        .collect();
+    let Some(program_files) = env.get("PROGRAMFILES(X86)").map(PathBuf::from) else {
+        return parts.join("\n");
+    };
+    let vswhere = program_files.join(r"Microsoft Visual Studio\Installer\vswhere.exe");
+    let installs = Command::new(&vswhere)
+        .args([
+            "-all",
+            "-products",
+            "*",
+            "-format",
+            "value",
+            "-property",
+            "installationPath",
+        ])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let mut installs: Vec<&str> = installs
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    installs.sort();
+    for install in installs {
+        let toolset = std::fs::read_to_string(
+            Path::new(install).join(r"VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt"),
+        )
+        .unwrap_or_default();
+        parts.push(format!("vs={install} toolset={}", toolset.trim()));
+    }
+    let mut sdks: Vec<String> = std::fs::read_dir(program_files.join(r"Windows Kits\10\Lib"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    sdks.sort();
+    parts.push(format!("sdks={}", sdks.join(",")));
+    parts.join("\n")
 }
 
 /// `rerun-if-env-changed` names and `rerun-if-changed` paths from the
@@ -961,6 +1075,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn launcher_replaces_binary_and_points_at_real() {
         let dir = tempfile::tempdir().unwrap();
@@ -972,6 +1087,30 @@ mod tests {
         let script = std::fs::read_to_string(&bin).unwrap();
         assert!(script.contains("__build-script"));
         assert!(script.contains(&*real_path(&bin).to_string_lossy()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_launcher_is_an_exe_whose_trailer_points_at_real() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("build_script_build-0123456789abcdef.exe");
+        std::fs::write(&bin, b"MZ real").unwrap();
+        install_launcher(&bin, "abc").unwrap();
+        let real = real_path(&bin);
+        assert_eq!(
+            real.file_name().unwrap(),
+            "build_script_build-0123456789abcdef.naspeed-real.exe"
+        );
+        assert_eq!(std::fs::read(&real).unwrap(), b"MZ real");
+        assert!(is_launcher(&bin));
+        let bytes = std::fs::read(&bin).unwrap();
+        assert!(bytes.starts_with(b"MZ"), "a PE executable");
+        let end = bytes.len() - LAUNCHER_MAGIC.len();
+        let len = u64::from_le_bytes(bytes[end - 8..end].try_into().unwrap()) as usize;
+        let payload = std::str::from_utf8(&bytes[end - 8 - len..end - 8]).unwrap();
+        let parts: Vec<&str> = payload.split('\n').collect();
+        assert_eq!(parts[1], real.to_str().unwrap());
+        assert_eq!(parts[2], "abc");
     }
 
     #[test]

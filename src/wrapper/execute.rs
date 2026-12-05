@@ -674,7 +674,7 @@ impl Job<'_> {
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| {
-                !n.ends_with(".naspeed-real")
+                !n.contains(".naspeed-real")
                     && !n.starts_with(".naspeed-")
                     && (n.starts_with(&plain) || n.starts_with(&lib) || n == stem)
             })
@@ -856,22 +856,18 @@ impl Job<'_> {
     /// For a build script, put naspeed's launcher where cargo expects the
     /// binary so the script's run can be cached too (see `build_script_run`).
     fn install_build_script_launcher(&self, entry: &Entry) {
-        // The launcher is a shell script standing in for the binary; Windows
-        // runs build scripts as `.exe` only, so their runs are not cached
-        // there (their compilation still is).
-        if cfg!(windows)
-            || self.cacheable.kind != UnitKind::BuildScript
-            || !self.settings.build_script_cache
-        {
+        if self.cacheable.kind != UnitKind::BuildScript || !self.settings.build_script_cache {
             return;
         }
-        let stem = &self.cacheable.output_stem;
-        let Some(binary) = entry.outputs.iter().find(|o| o.name == *stem) else {
+        let binary_name = crate::platform::exe_name(&self.cacheable.output_stem);
+        let Some(binary) = entry.outputs.iter().find(|o| o.name == binary_name) else {
             return;
         };
-        if let Err(e) =
-            build_script_run::install_launcher(&self.cacheable.out_dir.join(stem), &binary.object)
-        {
+        if let Err(e) = build_script_run::install_launcher(
+            &self.cacheable.out_dir.join(&binary_name),
+            &binary.object,
+        ) {
+            let stem = &self.cacheable.output_stem;
             warn!(%stem, "launcher not installed: {e:#}");
         }
     }
@@ -908,7 +904,7 @@ impl Job<'_> {
             // A build script's binary is exactly `<stem>` (`<stem>.exe` on
             // Windows, which the `<stem>.` prefix already covers).
             .filter(|n| {
-                !n.ends_with(".naspeed-real")
+                !n.contains(".naspeed-real")
                     && !n.starts_with(".naspeed-")
                     && (n.starts_with(&plain) || n.starts_with(&lib) || n == stem)
             })

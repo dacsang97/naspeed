@@ -13,9 +13,7 @@
 - On a volume without clone support (ext4, NTFS, other filesystems), naspeed
   still speeds builds up but saves no disk. On Windows, put projects and the
   store on a Dev Drive (ReFS) for block clones.
-- Windows: build-script *runs* are not cached (their compilation is). The run
-  cache swaps the script binary for a shell launcher, and Windows only runs
-  `.exe` build scripts. `ns test` has no runtime input tracer there, so test
+- Windows: `ns test` has no runtime input tracer, so test
   results are keyed on declared inputs only (as with `NASPEED_TEST_TRACE=0`).
   `ns dev` stops the app with Ctrl-Break and then ends its job object instead
   of SIGTERM/SIGKILL. `setup --cross` and `naspeed build <triple>.<glibc>`
