@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 
+use super::app_slot::EXIT_CONFIG;
 use super::dev_loop::{DevLoop, UiCommand};
 use super::env_file;
 use super::log_bus::AppState;
@@ -16,10 +17,22 @@ use super::status_line;
 
 impl DevLoop {
     pub(super) fn restart(&mut self, bins: &BTreeSet<String>, since_change: Instant) -> Result<()> {
+        self.restart_bins(bins, since_change, true)
+    }
+
+    fn restart_bins(
+        &mut self,
+        bins: &BTreeSet<String>,
+        since_change: Instant,
+        reset_backoff: bool,
+    ) -> Result<()> {
         for bin in bins {
             let Some(slot) = self.apps.get_mut(bin) else {
                 continue;
             };
+            if reset_backoff {
+                slot.reset_crash_streak();
+            }
             let mut env = match &slot.settings.env_file {
                 Some(path) => match env_file::load(path) {
                     Ok(vars) => vars,
@@ -172,25 +185,42 @@ impl DevLoop {
         for slot in self.apps.values_mut() {
             if let Some(status) = slot.try_wait()? {
                 let code = status.code();
-                if code == Some(0) {
-                    // A clean exit ends the app's session; edits wake it again.
-                    status_line::warn(
-                        &self.bus,
-                        format!(
-                            "{} exited ({status}); waiting for changes",
-                            slot.settings.bin
-                        ),
-                    );
-                } else {
-                    let delay = slot.queue_crash_retry();
-                    status_line::warn(
-                        &self.bus,
-                        format!(
-                            "{} exited ({status}); restarting in {}",
-                            slot.settings.bin,
-                            status_line::ms(delay)
-                        ),
-                    );
+                match code {
+                    Some(0) => {
+                        // A clean exit ends the app's session; edits wake it again.
+                        slot.reset_crash_streak();
+                        status_line::warn(
+                            &self.bus,
+                            format!(
+                                "{} exited ({status}); waiting for changes",
+                                slot.settings.bin
+                            ),
+                        );
+                    }
+                    Some(EXIT_CONFIG) => {
+                        // sysexits.h EX_CONFIG (78): non-retryable configuration, port,
+                        // or lock error. Hold off automatic retries until watched inputs
+                        // change or a manual restart is requested.
+                        slot.reset_crash_streak();
+                        status_line::error(
+                            &self.bus,
+                            format!(
+                                "{} exited with configuration error ({status}); waiting for changes or manual restart",
+                                slot.settings.bin
+                            ),
+                        );
+                    }
+                    _ => {
+                        let delay = slot.queue_crash_retry();
+                        status_line::warn(
+                            &self.bus,
+                            format!(
+                                "{} exited ({status}); restarting in {}",
+                                slot.settings.bin,
+                                status_line::ms(delay)
+                            ),
+                        );
+                    }
                 }
                 self.bus
                     .status(slot.settings.bin.clone(), AppState::Crashed { code });
@@ -226,7 +256,7 @@ impl DevLoop {
             .map(|(bin, _)| bin.clone())
             .collect();
         if !due.is_empty() && !shutdown_requested() {
-            self.restart(&due, Instant::now())?;
+            self.restart_bins(&due, Instant::now(), false)?;
         }
         if let Some(tests) = self.tests.as_mut()
             && tests.poll()?.is_some()
