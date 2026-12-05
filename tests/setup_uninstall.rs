@@ -34,18 +34,21 @@ impl Home {
         }
     }
 
-    fn naspeed(&self, args: &[&str]) -> String {
-        let out = Command::new(NASPEED)
-            .env("NO_COLOR", "1")
-            .args(args)
+    /// Any program with this throwaway home in effect.
+    fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.env("NO_COLOR", "1")
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env("CARGO_HOME", &self.cargo_home)
             .env("NASPEED_CONFIG_DIR", &self.config)
             .env_remove("RUSTC_WRAPPER")
-            .env_remove("NASPEED_STORE")
-            .output()
-            .unwrap();
+            .env_remove("NASPEED_STORE");
+        cmd
+    }
+
+    fn naspeed(&self, args: &[&str]) -> String {
+        let out = self.command(NASPEED).args(args).output().unwrap();
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
@@ -266,4 +269,209 @@ fn shell_rc_wrapper_is_reported_not_edited() {
         std::fs::read_to_string(rc).unwrap(),
         "export RUSTC_WRAPPER=sccache\n"
     );
+}
+
+/// `ns update` on a Windows manual install (the install script, a downloaded
+/// zip): there is no package manager to go through, so it fetches the release
+/// zip for this CPU, checks it against the `.sha256` uploaded with it and
+/// runs the unpacked binary's `setup` from a temp dir.
+#[cfg(windows)]
+mod manual_update {
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
+    use std::sync::{Arc, Mutex};
+
+    use sha2::{Digest, Sha256};
+
+    use super::{Home, assert_ns_alias, bin};
+
+    /// Where the fake release's `setup` records the file it ran from.
+    const SETUP_RAN: &str = "NASPEED_TEST_SETUP_RAN";
+
+    struct ReleaseServer {
+        hits: Arc<Mutex<Vec<String>>>,
+        api: String,
+    }
+
+    impl ReleaseServer {
+        /// Answers the `latest` API with `asset` attached, and serves the
+        /// zip with `sidecar` next to it.
+        fn start(asset: &str, zip: Vec<u8>, sidecar: String) -> ReleaseServer {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let api = format!("http://{}", server.server_addr());
+            let latest = serde_json::json!({
+                "tag_name": "v99.0.0",
+                "assets": [{
+                    "name": asset,
+                    "browser_download_url": format!("{api}/dl/{asset}"),
+                }],
+            })
+            .to_string()
+            .into_bytes();
+            let sidecar = sidecar.into_bytes();
+            let hits = Arc::new(Mutex::new(Vec::new()));
+            let logged = hits.clone();
+            std::thread::spawn(move || {
+                for request in server.incoming_requests() {
+                    let path = request.url().to_string();
+                    logged.lock().unwrap().push(path.clone());
+                    let (body, kind) = match path.as_str() {
+                        p if p.starts_with("/repos/") => (latest.clone(), "application/json"),
+                        p if p.ends_with(".sha256") => (sidecar.clone(), "text/plain"),
+                        p if p.starts_with("/dl/") => (zip.clone(), "application/zip"),
+                        _ => (Vec::new(), "text/plain"),
+                    };
+                    let response = tiny_http::Response::from_data(body)
+                        .with_header(tiny_http::Header::from_bytes("Content-Type", kind).unwrap());
+                    let _ = request.respond(response);
+                }
+            });
+            ReleaseServer { hits, api }
+        }
+
+        fn requested(&self, path: &str) -> bool {
+            self.hits.lock().unwrap().iter().any(|p| p == path)
+        }
+    }
+
+    /// A stand-in release binary: `setup` records the file it ran from.
+    fn fake_binary(dir: &Path) -> PathBuf {
+        let src = dir.join("fake.rs");
+        std::fs::write(
+            &src,
+            r#"fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("setup") {
+        let ran_from = std::env::current_exe().unwrap();
+        std::fs::write(std::env::var("SETUP_RAN").unwrap(), ran_from.display().to_string()).unwrap();
+    }
+}
+"#
+            .replace("SETUP_RAN", SETUP_RAN),
+        )
+        .unwrap();
+        let exe = dir.join("naspeed.exe");
+        let out = Command::new("rustc")
+            .args(["--edition", "2021", "-O"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "rustc failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        exe
+    }
+
+    /// The release zip for this CPU and the `.sha256` uploaded with it.
+    fn release(dir: &Path, binary: &Path) -> (String, Vec<u8>, String) {
+        let asset = format!(
+            "naspeed-v99.0.0-{}-pc-windows-msvc.zip",
+            std::env::consts::ARCH
+        );
+        let license = dir.join("LICENSE");
+        std::fs::write(&license, "Apache-2.0").unwrap();
+        let zip = dir.join("release.zip");
+        naspeed::release::archive::write_archive(
+            naspeed::project::ns_config::ArchiveFormat::Zip,
+            &zip,
+            asset.trim_end_matches(".zip"),
+            &[
+                naspeed::release::archive::Entry {
+                    name: "LICENSE".into(),
+                    source: license,
+                    executable: false,
+                },
+                naspeed::release::archive::Entry {
+                    name: "naspeed.exe".into(),
+                    source: binary.to_path_buf(),
+                    executable: true,
+                },
+            ],
+            0,
+        )
+        .unwrap();
+        let zip = std::fs::read(&zip).unwrap();
+        let digest = naspeed::release::checksums::hex(&Sha256::digest(&zip));
+        let sidecar = format!("{digest} *{asset}\n");
+        (asset, zip, sidecar)
+    }
+
+    fn shown(out: &Output) -> String {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    }
+
+    #[test]
+    fn manual_install_updates_from_the_release_zip() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = Home::new(None);
+        h.setup();
+        let ns = h.cargo_home.join("bin").join("ns.exe");
+        let installed = std::fs::read(bin(&h)).unwrap();
+        let marker = dir.path().join("setup-ran");
+        let (asset, zip, sidecar) = release(dir.path(), &fake_binary(dir.path()));
+        let update = |server: &ReleaseServer, args: &[&str]| {
+            h.command(&ns)
+                .args(args)
+                .env("NASPEED_RELEASE_API", &server.api)
+                .env(SETUP_RAN, &marker)
+                .output()
+                .unwrap()
+        };
+
+        // `--check` names the command and does nothing else.
+        let good = ReleaseServer::start(&asset, zip.clone(), sidecar);
+        let out = update(&good, &["update", "--check"]);
+        let text = shown(&out);
+        assert!(
+            out.status.success() && text.contains("update with: ns update"),
+            "{text}"
+        );
+        assert!(!marker.exists());
+
+        // The update fetches the zip for this CPU with its checksum, and runs
+        // the unpacked binary from a temp dir that is gone afterwards.
+        let out = update(&good, &["update"]);
+        let text = shown(&out);
+        assert!(
+            out.status.success() && text.contains("updated to 99.0.0"),
+            "{text}"
+        );
+        assert!(
+            good.requested(&format!("/dl/{asset}"))
+                && good.requested(&format!("/dl/{asset}.sha256")),
+            "{:?}",
+            good.hits.lock().unwrap()
+        );
+        let ran_from = PathBuf::from(std::fs::read_to_string(&marker).unwrap());
+        assert!(
+            ran_from.starts_with(std::env::temp_dir()) && !ran_from.exists(),
+            "{}",
+            ran_from.display()
+        );
+
+        // A checksum that does not match stops before anything runs.
+        std::fs::remove_file(&marker).unwrap();
+        let wrong = format!("{} *{asset}\n", "0".repeat(64));
+        let bad = ReleaseServer::start(&asset, zip, wrong);
+        let out = update(&bad, &["update"]);
+        let text = shown(&out);
+        assert!(
+            !out.status.success() && text.contains("checksum mismatch"),
+            "{text}"
+        );
+        assert!(!marker.exists());
+
+        // The fake release does not install: the old binary is still there.
+        assert_eq!(std::fs::read(bin(&h)).unwrap(), installed);
+        assert_ns_alias(&ns, &bin(&h));
+    }
 }

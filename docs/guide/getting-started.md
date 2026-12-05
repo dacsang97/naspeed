@@ -112,8 +112,9 @@ folder on another drive. Run setup once per drive that holds projects.
 
 On NTFS naspeed speeds builds up but copies instead of cloning, so it saves no
 disk; keep code and store on a [Dev Drive](https://learn.microsoft.com/windows/dev-drive/)
-(ReFS) to save disk as well. To upgrade, install the new release and run
-`naspeed setup` again. Build-script run caching, `ns test` runtime input
+(ReFS) to save disk as well. To upgrade, run `ns update`: it downloads the
+release zip for your CPU, checks its SHA-256 and runs `naspeed setup`.
+Build-script run caching, `ns test` runtime input
 tracking and `setup --cross` are not available on Windows (see [Limits](./limits)).
 
 ## Check that it works

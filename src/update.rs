@@ -8,10 +8,17 @@
 //! prints a one-line notice through the log bus. `NASPEED_UPDATE_CHECK=0`
 //! opts out of the notice and the refresh.
 
+//! Windows has no package manager for naspeed, so a manual install (the
+//! install script, a downloaded zip) updates itself: `ns update` fetches the
+//! release zip for this CPU, checks it against the `.sha256` uploaded with
+//! it and runs the unpacked binary's `setup`, like `docs/public/install.ps1`.
+
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::config;
 
@@ -20,7 +27,8 @@ use crate::config;
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
 pub const RELEASES_URL: &str = "https://github.com/dacsang97/naspeed/releases/latest";
-const GITHUB_LATEST_API: &str = "https://api.github.com/repos/dacsang97/naspeed/releases/latest";
+/// GitHub API root; `NASPEED_RELEASE_API` points tests at a local server.
+const GITHUB_API: &str = "https://api.github.com";
 const CRATES_IO_API: &str = "https://crates.io/api/v1/crates/naspeed";
 const TAP_FORMULA_RAW: &str =
     "https://raw.githubusercontent.com/dacsang97/homebrew-tap/main/naspeed.rb";
@@ -31,6 +39,11 @@ const UPDATE_CACHE_TTL_SECS: u64 = 20 * 3600;
 const NO_UPDATE_CACHE_TTL_SECS: u64 = 15 * 60;
 /// Update checks must never hang a development loop.
 const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A download may be slow, but a stalled one is given up on.
+const STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// The release zip is a few MiB; nothing legitimate comes near this.
+const ARCHIVE_LIMIT: u64 = 512 << 20;
 
 /// How the user installs naspeed; decides both the version to compare
 /// against and the upgrade instruction.
@@ -53,8 +66,14 @@ impl InstallMethod {
             InstallMethod::Brew => "brew upgrade dacsang97/tap/naspeed && naspeed setup",
             InstallMethod::Cargo => "cargo install naspeed --locked && naspeed setup",
             InstallMethod::Other => {
-                "download the latest release from \
-                https://github.com/dacsang97/naspeed/releases/latest and run `naspeed setup`"
+                // Windows has no package manager channel: `ns update` fetches
+                // the release itself.
+                if cfg!(windows) {
+                    "ns update (downloads the latest release)"
+                } else {
+                    "download the latest release from \
+                    https://github.com/dacsang97/naspeed/releases/latest and run `naspeed setup`"
+                }
             }
         }
     }
@@ -146,6 +165,26 @@ fn fetch(url: &str) -> Result<String> {
     Ok(body)
 }
 
+/// A release file. Unlike [`fetch`], a slow link may take its time: only a
+/// stalled download is given up on.
+fn get(url: &str) -> Result<Vec<u8>> {
+    let mut resp = ureq::Agent::config_builder()
+        .timeout_connect(Some(FETCH_TIMEOUT))
+        .timeout_recv_response(Some(STALL_TIMEOUT))
+        .timeout_per_read(Some(STALL_TIMEOUT))
+        .user_agent(concat!("naspeed/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .new_agent()
+        .get(url)
+        .call()
+        .with_context(|| format!("GET {url}"))?;
+    Ok(resp
+        .body_mut()
+        .with_config()
+        .limit(ARCHIVE_LIMIT)
+        .read_to_vec()?)
+}
+
 /// The newest version installable through this channel right now.
 pub fn latest_for(method: InstallMethod) -> Result<String> {
     match method {
@@ -181,15 +220,158 @@ pub fn latest_for(method: InstallMethod) -> Result<String> {
                 .max_stable_version
                 .unwrap_or(resp.krate.max_version))
         }
-        InstallMethod::Other => {
-            #[derive(Deserialize)]
-            struct Release {
-                tag_name: String,
-            }
-            let release: Release = serde_json::from_str(&fetch(GITHUB_LATEST_API)?)?;
-            Ok(release.tag_name.trim_start_matches('v').to_string())
+        InstallMethod::Other => Ok(latest_release()?.version()),
+    }
+}
+
+/// A file uploaded with a GitHub release.
+#[derive(Debug, Deserialize)]
+pub struct Asset {
+    pub name: String,
+    #[serde(rename = "browser_download_url")]
+    pub download_url: String,
+}
+
+/// The latest GitHub release: its tag and the files uploaded with it.
+#[derive(Debug, Deserialize)]
+pub struct Release {
+    tag_name: String,
+    assets: Vec<Asset>,
+}
+
+impl Release {
+    pub fn tag(&self) -> &str {
+        &self.tag_name
+    }
+
+    /// The version, without the tag's `v`.
+    fn version(&self) -> String {
+        self.tag_name.trim_start_matches('v').to_string()
+    }
+
+    /// The zip for a Windows CPU, `naspeed-<tag>-<arch>-pc-windows-msvc.zip`,
+    /// as `ns release` uploads it (the `.zip.sha256` next to it never matches).
+    pub fn windows_zip(&self, arch: &str) -> Option<&Asset> {
+        let suffix = format!("-{arch}-pc-windows-msvc.zip");
+        self.assets.iter().find(|a| a.name.ends_with(&suffix))
+    }
+}
+
+/// The latest GitHub release, with the files uploaded with it.
+pub fn latest_release() -> Result<Release> {
+    let api = std::env::var("NASPEED_RELEASE_API")
+        .map(|api| api.trim_end_matches('/').to_string())
+        .unwrap_or_else(|_| GITHUB_API.to_string());
+    serde_json::from_str(&fetch(&format!(
+        "{api}/repos/dacsang97/naspeed/releases/latest"
+    ))?)
+    .context("parse the latest GitHub release")
+}
+
+/// The digest in a `<archive>.sha256` sidecar: `<hex> *<archive>`, the form
+/// the release uploads.
+fn sidecar_digest(sidecar: &str) -> Result<&str> {
+    sidecar
+        .split_whitespace()
+        .next()
+        .context("empty checksum file")
+}
+
+/// `naspeed.exe` out of a release archive checked against its sidecar.
+fn verified_binary(archive: &[u8], sidecar: &str, name: &str) -> Result<Vec<u8>> {
+    let expected = sidecar_digest(sidecar)?;
+    let actual = crate::release::checksums::hex(&Sha256::digest(archive));
+    if !actual.eq_ignore_ascii_case(expected) {
+        bail!("{name}: checksum mismatch (expected {expected}, got {actual})");
+    }
+    unzip_binary(archive)
+}
+
+/// The binary in a release zip, where it sits under the archive's directory
+/// next to the license files.
+fn unzip_binary(archive: &[u8]) -> Result<Vec<u8>> {
+    let binary = crate::platform::exe_name("naspeed");
+    let mut zip =
+        zip::ZipArchive::new(std::io::Cursor::new(archive)).context("open the release zip")?;
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i)?;
+        if !entry.is_dir() && entry.name()?.rsplit('/').next() == Some(binary.as_str()) {
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes)?;
+            return Ok(bytes);
         }
     }
+    bail!("no {binary} in the release zip")
+}
+
+/// A fresh directory under the system temp dir, removed when dropped.
+#[derive(Debug)]
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Result<Self> {
+        let dir = std::env::temp_dir().join(format!("naspeed-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A verified release, unpacked under the system temp dir.
+#[derive(Debug)]
+pub struct Unpacked {
+    /// The binary, ready to run `setup` from.
+    pub exe: PathBuf,
+    _dir: TempDir,
+}
+
+/// Downloads `asset` and the `.sha256` uploaded with it, checks one against
+/// the other and unpacks the binary: what `docs/public/install.ps1` does.
+pub fn unpack_asset(asset: &Asset) -> Result<Unpacked> {
+    let archive = get(&asset.download_url)?;
+    let sidecar = get(&format!("{}.sha256", asset.download_url))?;
+    let binary = verified_binary(&archive, &String::from_utf8_lossy(&sidecar), &asset.name)?;
+    let dir = TempDir::new("download")?;
+    let exe = dir.0.join(crate::platform::exe_name("naspeed"));
+    std::fs::write(&exe, binary).with_context(|| format!("write {}", exe.display()))?;
+    Ok(Unpacked { exe, _dir: dir })
+}
+
+/// Windows cannot replace a running executable, and `ns update` normally is
+/// the installed binary or its `ns.exe` hard link. Runs the update again from
+/// a copy under the system temp dir, so the update itself never runs from the
+/// file it replaces, and returns that run's exit code. `None` when this
+/// process is not the install and nothing was rerun.
+#[cfg(windows)]
+pub fn rerun_outside_install() -> Result<Option<u8>> {
+    use std::process::Command;
+    let running = crate::platform::canonicalize(
+        std::env::current_exe().context("locate the running naspeed")?,
+    )?;
+    let is_running =
+        |path: PathBuf| crate::platform::canonicalize(path).is_ok_and(|path| path == running);
+    if !is_running(crate::setup::installed_binary()) && !is_running(crate::setup::ns_alias()) {
+        return Ok(None);
+    }
+    let dir = TempDir::new("update")?;
+    let copy = dir.0.join(crate::platform::exe_name("naspeed"));
+    std::fs::copy(&running, &copy).with_context(|| format!("copy {}", running.display()))?;
+    // `--check` returned earlier: the copy takes no flags.
+    let status = Command::new(&copy).arg("update").status();
+    drop(dir);
+    let status = status.with_context(|| format!("start {}", copy.display()))?;
+    Ok(Some(
+        status
+            .code()
+            .and_then(|c| u8::try_from(c).ok())
+            .unwrap_or(1),
+    ))
 }
 
 /// The newest version worth telling the user about: cached if fresh,
@@ -340,5 +522,100 @@ mod tests {
         assert!(n.contains("brew upgrade dacsang97/tap/naspeed"));
         assert!(n.contains(CURRENT) && n.contains(future));
         assert!(notice(InstallMethod::Cargo, CURRENT).is_none());
+    }
+
+    #[test]
+    fn manual_install_is_told_to_run_update_only_on_windows() {
+        // A clearly future version: this test must survive every version bump.
+        let n = notice(InstallMethod::Other, "99.0.0").unwrap();
+        if cfg!(windows) {
+            assert!(
+                n.ends_with("update with: ns update (downloads the latest release)"),
+                "{n}"
+            );
+        } else {
+            assert!(n.contains("releases/latest and run `naspeed setup`"), "{n}");
+        }
+    }
+
+    #[test]
+    fn release_zip_follows_the_cpu() {
+        let release: Release = serde_json::from_str(
+            r#"{"tag_name":"v0.16.0","assets":[
+                {"name":"naspeed-v0.16.0-x86_64-unknown-linux-musl.tar.gz","browser_download_url":"linux"},
+                {"name":"naspeed-v0.16.0-x86_64-pc-windows-msvc.zip","browser_download_url":"x64"},
+                {"name":"naspeed-v0.16.0-x86_64-pc-windows-msvc.zip.sha256","browser_download_url":"sum"},
+                {"name":"naspeed-v0.16.0-aarch64-pc-windows-msvc.zip","browser_download_url":"arm"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(release.tag(), "v0.16.0");
+        assert_eq!(release.version(), "0.16.0");
+        assert_eq!(release.windows_zip("x86_64").unwrap().download_url, "x64");
+        assert_eq!(release.windows_zip("aarch64").unwrap().download_url, "arm");
+        assert!(release.windows_zip("riscv64").is_none());
+    }
+
+    #[test]
+    fn release_binary_needs_its_checksum() {
+        use crate::project::ns_config::ArchiveFormat;
+        use crate::release::archive::{Entry, write_archive};
+
+        let dir = tempfile::tempdir().unwrap();
+        let binary = crate::platform::exe_name("naspeed");
+        std::fs::write(dir.path().join("bin"), b"MZ fake binary").unwrap();
+        let license = Entry {
+            name: "LICENSE".into(),
+            source: dir.path().join("LICENSE"),
+            executable: false,
+        };
+        std::fs::write(&license.source, b"Apache-2.0").unwrap();
+        let payload = Entry {
+            name: binary.clone(),
+            source: dir.path().join("bin"),
+            executable: true,
+        };
+        let archive = dir.path().join("release.zip");
+        let pack = |entries: &[Entry]| {
+            write_archive(ArchiveFormat::Zip, &archive, "naspeed-v9.9.9-x", entries, 0).unwrap();
+            std::fs::read(&archive).unwrap()
+        };
+        let sidecar_of = |zip: &[u8]| {
+            format!(
+                "{} *release.zip\n",
+                crate::release::checksums::hex(&Sha256::digest(zip))
+            )
+        };
+
+        // The form the release uploads (a binary-mode `*`), and `sha256sum`'s.
+        let zip = pack(&[license.clone(), payload.clone()]);
+        assert_eq!(
+            verified_binary(&zip, &sidecar_of(&zip), "release.zip").unwrap(),
+            b"MZ fake binary"
+        );
+        let sum = crate::release::checksums::hex(&Sha256::digest(&zip));
+        assert_eq!(
+            verified_binary(
+                &zip,
+                &format!("{}  release.zip", sum.to_uppercase()),
+                "release.zip"
+            )
+            .unwrap(),
+            b"MZ fake binary"
+        );
+
+        let wrong = format!("{} *release.zip\n", "0".repeat(64));
+        let err = verified_binary(&zip, &wrong, "release.zip")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("release.zip: checksum mismatch"), "{err}");
+        assert!(verified_binary(&zip, "\n", "release.zip").is_err());
+
+        // Right checksum, but the archive carries no binary.
+        let no_binary = pack(&[license]);
+        let err = verified_binary(&no_binary, &sidecar_of(&no_binary), "release.zip")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, format!("no {binary} in the release zip"));
     }
 }
