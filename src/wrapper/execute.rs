@@ -1044,9 +1044,12 @@ impl Job<'_> {
             if self.cacheable.kind == UnitKind::Library {
                 // Prefer non-.rmeta library outputs when present (rlib / proc-macro
                 // carries everything rustc wrote); fall back to .rmeta on `cargo check`.
+                // link.exe records its working dir (the checkout) in a dylib's
+                // `.pdb` and `.dll.exp`: link metadata the program never reads,
+                // like ld64's debug map, so they are not scanned.
                 let mut libraries: Vec<&Path> = pending
                     .iter()
-                    .filter(|(name, ..)| !name.ends_with(".rmeta"))
+                    .filter(|(name, ..)| !name.ends_with(".rmeta") && !is_link_metadata(name))
                     .map(|(_, path, _)| path.as_path())
                     .collect();
                 if libraries.is_empty() {
@@ -1055,6 +1058,16 @@ impl Job<'_> {
                 prehashed = baked_paths::key_baked_paths_with_hashes(
                     &mut env_deps,
                     &libraries,
+                    &self.env,
+                    &self.baked_scope(),
+                )?;
+            } else if self.cacheable.kind == UnitKind::BuildScript {
+                // A script holding `env!("CARGO_MANIFEST_DIR")` runs against
+                // its own checkout only.
+                let binary = out_dir.join(crate::platform::exe_name(stem));
+                prehashed = baked_paths::key_baked_paths_with_hashes(
+                    &mut env_deps,
+                    &[binary.as_path()],
                     &self.env,
                     &self.baked_scope(),
                 )?;
@@ -1169,6 +1182,12 @@ pub(crate) fn workspace_remap_args(source_root: &Path, profile_dir: &Path) -> Ve
 
 fn is_finished_rust_library(name: &str) -> bool {
     name.ends_with(".rlib") || name.ends_with(".rmeta")
+}
+
+/// What link.exe writes next to a dylib besides the dylib itself: debug info
+/// and the import library with its export file.
+fn is_link_metadata(name: &str) -> bool {
+    name.ends_with(".pdb") || name.ends_with(".dll.exp") || name.ends_with(".dll.lib")
 }
 
 /// Only files that can later be passed as `--extern` or `link:` inputs need
