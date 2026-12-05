@@ -81,9 +81,9 @@ jobs:
 
   # Build scripts and linked executables through the store with real cargo:
   # build-script runs (registry and workspace), executables, and their
-  # sharing across target dirs and checkouts. Its own job so it overlaps the
-  # main test job. `build_script_run` drives `__build-script` with shell
-  # scripts and only has tests on Unix.
+  # sharing across target dirs, checkouts and exported stores. Its own job
+  # so it overlaps the main test job. `build_script_run` drives
+  # `__build-script` with shell scripts and only has tests on Unix.
   test-build-scripts:
     name: test-build-scripts (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -108,6 +108,7 @@ jobs:
           --test workspace_build_script_run
           --test workspace_build_script_inputs
           --test executable_cache
+          --test cache_transfer
 
   # The Windows end-to-end suites (installer, store restore into a second
   # target dir, freshness) in their own job so they overlap the main test

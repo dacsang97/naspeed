@@ -136,7 +136,8 @@ pub fn validate_manifest(manifest: &Manifest) -> Result<()> {
             let rel = [PROFILE_TOKEN, CARGO_HOME_TOKEN, WORKSPACE_TOKEN]
                 .iter()
                 .find_map(|t| path.strip_prefix(t))
-                .map(|r| r.trim_start_matches('/'))
+                // Windows dep-info paths continue after the token with `\`.
+                .map(|r| r.trim_start_matches(['/', '\\']))
                 .unwrap_or(path);
             if !is_inside(rel) {
                 bail!("manifest names file {path:?} outside the build");
@@ -207,6 +208,8 @@ mod tests {
             "file:src/lib.rs".into(),
             format!("file:{CARGO_HOME_TOKEN}/registry/src/x/lib.rs"),
             format!("file:{PROFILE_TOKEN}/build/x/out/gen.rs"),
+            format!("file:{WORKSPACE_TOKEN}\\src\\main.rs"),
+            format!("file:{PROFILE_TOKEN}\\build\\x\\out\\gen.rs"),
         ]);
         validate_manifest(&ok).unwrap();
         for bad in ["file:/", "file:../../etc/passwd", "file:/etc/passwd"] {
@@ -215,6 +218,11 @@ mod tests {
         }
         let m = Manifest::new(vec![format!("file:{WORKSPACE_TOKEN}/../x")]);
         assert!(validate_manifest(&m).is_err());
+        #[cfg(windows)]
+        {
+            let m = Manifest::new(vec![format!("file:{WORKSPACE_TOKEN}\\..\\x")]);
+            assert!(validate_manifest(&m).is_err());
+        }
     }
 
     #[test]
