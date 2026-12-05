@@ -22,11 +22,18 @@ pub struct AppSlot {
     readers: Vec<JoinHandle<()>>,
     bus: LogBus,
     colorize: bool,
-    /// Consecutive crash restarts; reset when a process starts successfully.
+    /// Consecutive crash restarts; reset on watched/manual restarts or after
+    /// running cleanly past `CRASH_STREAK_RESET_UPTIME`.
     crash_streak: u32,
+    /// When the most recent child process was spawned.
+    started_at: Option<Instant>,
     /// When the next automatic retry after a nonzero exit may run.
     retry_at: Option<Instant>,
 }
+
+/// BSD/POSIX `sysexits.h` `EX_CONFIG`: non-retryable configuration, port, or
+/// lock error that waits for watched input changes or a manual restart.
+pub const EXIT_CONFIG: i32 = 78;
 
 /// First automatic retry delay after an app exits nonzero.
 pub const CRASH_RETRY_MIN: Duration = Duration::from_secs(1);
@@ -34,6 +41,8 @@ pub const CRASH_RETRY_MIN: Duration = Duration::from_secs(1);
 /// crash that becomes healthy after an outside fix (own watcher, editor,
 /// generated code) recovers without a manual restart.
 pub const CRASH_RETRY_MAX: Duration = Duration::from_secs(30);
+/// Minimum healthy runtime before a subsequent crash resets `crash_streak`.
+pub const CRASH_STREAK_RESET_UPTIME: Duration = Duration::from_secs(5);
 
 impl AppSlot {
     pub fn new(settings: AppSettings, bus: LogBus, colorize: bool) -> AppSlot {
@@ -46,6 +55,7 @@ impl AppSlot {
             bus,
             colorize,
             crash_streak: 0,
+            started_at: None,
             retry_at: None,
         }
     }
@@ -54,13 +64,29 @@ impl AppSlot {
     /// spawn; returns the delay. Doubles from `CRASH_RETRY_MIN`, capped at
     /// `CRASH_RETRY_MAX`.
     pub fn queue_crash_retry(&mut self) -> Duration {
+        self.queue_crash_retry_at(Instant::now())
+    }
+
+    pub fn queue_crash_retry_at(&mut self, now: Instant) -> Duration {
+        if self.started_at.take().is_some_and(|started| {
+            now.saturating_duration_since(started) >= CRASH_STREAK_RESET_UPTIME
+        }) {
+            self.crash_streak = 0;
+        }
         self.crash_streak = self.crash_streak.saturating_add(1);
         let shift = self.crash_streak.saturating_sub(1).min(5);
         let delay = CRASH_RETRY_MIN
             .saturating_mul(1 << shift)
             .min(CRASH_RETRY_MAX);
-        self.retry_at = Some(Instant::now() + delay);
+        self.retry_at = Some(now + delay);
         delay
+    }
+
+    /// Clears any scheduled crash retry and resets the backoff streak.
+    pub fn reset_crash_streak(&mut self) {
+        self.crash_streak = 0;
+        self.started_at = None;
+        self.retry_at = None;
     }
 
     /// Whether the scheduled crash retry is due.
@@ -132,7 +158,7 @@ impl AppSlot {
         self.child = Some(child);
         self.bus
             .status(self.settings.bin.clone(), AppState::Running { pid });
-        self.crash_streak = 0;
+        self.started_at = Some(Instant::now());
         self.retry_at = None;
         Ok(pid)
     }
@@ -151,6 +177,7 @@ impl AppSlot {
     }
 
     pub fn stop(&mut self, grace: Duration) {
+        self.started_at = None;
         self.retry_at = None;
         if let Some(mut child) = self.child.take() {
             child.stop(grace);
@@ -287,5 +314,61 @@ mod tests {
         let _ = std::process::Command::new("pkill")
             .args(["-f", "ns-fixture-orphan"])
             .status();
+    }
+}
+
+#[cfg(test)]
+mod backoff_tests {
+    use super::*;
+
+    fn test_slot() -> AppSlot {
+        let settings = AppSettings {
+            bin: "fixture".into(),
+            target: AppTarget::Binary {
+                owner: "fixture".into(),
+                args: Vec::new(),
+            },
+            env_file: None,
+            ports: Vec::new(),
+            live: None,
+        };
+        let (bus, _rx) = LogBus::channel();
+        AppSlot::new(settings, bus, false)
+    }
+
+    #[test]
+    fn rapid_crashes_preserve_exponential_backoff_until_healthy_uptime_or_reset() {
+        let mut slot = test_slot();
+        let t0 = Instant::now();
+
+        let expected_secs = [1, 2, 4, 8, 16, 30, 30];
+        for (idx, want_secs) in expected_secs.into_iter().enumerate() {
+            // Simulate a spawn that exits 50ms later (< CRASH_STREAK_RESET_UPTIME).
+            let spawn_time = t0 + Duration::from_secs(idx as u64);
+            slot.started_at = Some(spawn_time);
+            slot.retry_at = None;
+
+            let got = slot.queue_crash_retry_at(spawn_time + Duration::from_millis(50));
+            assert_eq!(got, Duration::from_secs(want_secs), "attempt {idx}");
+        }
+
+        // Running cleanly past CRASH_STREAK_RESET_UPTIME resets the next crash delay to 1s.
+        let stable_start = t0 + Duration::from_secs(100);
+        slot.started_at = Some(stable_start);
+        let after_stable = slot.queue_crash_retry_at(stable_start + CRASH_STREAK_RESET_UPTIME);
+        assert_eq!(after_stable, CRASH_RETRY_MIN);
+
+        // Bump streak again, then verify reset_crash_streak clears retry_at and streak.
+        slot.started_at = Some(stable_start + Duration::from_secs(10));
+        assert_eq!(
+            slot.queue_crash_retry_at(stable_start + Duration::from_secs(11)),
+            Duration::from_secs(2)
+        );
+        slot.reset_crash_streak();
+        assert!(!slot.retry_due());
+        assert_eq!(
+            slot.queue_crash_retry_at(stable_start + Duration::from_secs(12)),
+            CRASH_RETRY_MIN
+        );
     }
 }

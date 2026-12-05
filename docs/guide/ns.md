@@ -323,7 +323,8 @@ processes alive. Files observed during the cycle run in the next cycle. An app
 that exits nonzero restarts itself after a short backoff (1s up to 30s), so a
 crash from inputs the watcher cannot see - a sub-watch generated file, a
 script, an editor fix the watcher missed - recovers without restarting
-`ns dev`; a clean exit waits for the next change.
+`ns dev`; a clean exit (`0`) or configuration exit (`78`, `EX_CONFIG`) waits
+for the next change or manual restart.
 
 ### External commands
 

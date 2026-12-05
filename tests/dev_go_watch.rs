@@ -307,7 +307,34 @@ fn go_workspace_builds_tests_and_restarts_only_affected_mains() {
         "func Text() string",
     );
     session.wait_log("started api", starts + 1);
-    assert_ne!(session.pid(api_port), api6);
+    let api7 = session.pid(api_port);
+    assert_ne!(api7, api6);
+
+    // EX_CONFIG (exit 78) pauses automatic retries instead of looping every 1s,
+    // then wakes immediately on the next watched change.
+    let starts_before_78 = session.count("started api");
+    session.replace(
+        "svc/cmd/api/main.go",
+        "\tflag.Parse()",
+        "\tflag.Parse()\n\tos.Exit(78)",
+    );
+    session.wait_log("started api", starts_before_78 + 1);
+    session.wait_log("exited with configuration error", 1);
+    std::thread::sleep(Duration::from_millis(1600));
+    assert_eq!(
+        session.count("started api"),
+        starts_before_78 + 1,
+        "EX_CONFIG (78) must wait for changes instead of auto-restarting:\n{}",
+        session.text()
+    );
+
+    session.replace(
+        "svc/cmd/api/main.go",
+        "\tflag.Parse()\n\tos.Exit(78)",
+        "\tflag.Parse()",
+    );
+    session.wait_log("started api", starts_before_78 + 2);
+    session.wait_body(api_port, "/", "hello go v2 extra v2 dynamic v2");
 
     drop(session);
     let _ = std::fs::remove_dir_all(root);
