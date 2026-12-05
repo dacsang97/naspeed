@@ -37,6 +37,25 @@ pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     std::fs::set_permissions(path, perms)
 }
 
+/// Set `path`'s mtime to now from the clock NTFS stamps files with
+/// (`GetSystemTimeAsFileTime`, one tick resolution), not the precise one:
+/// a precise "now" can be newer than a timestamp cargo writes right after.
+pub fn set_mtime_now(path: &Path) -> io::Result<()> {
+    use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+    let mut now = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    // SAFETY: writes the current system time into `now`.
+    unsafe { GetSystemTimeAsFileTime(&mut now) };
+    let ticks = (u64::from(now.dwHighDateTime) << 32) | u64::from(now.dwLowDateTime);
+    // 100 ns ticks since 1601-01-01 → seconds and nanoseconds since 1970.
+    const UNIX_EPOCH_SECS: i64 = 11_644_473_600;
+    let secs = (ticks / 10_000_000) as i64 - UNIX_EPOCH_SECS;
+    let nanos = (ticks % 10_000_000) as u32 * 100;
+    filetime::set_file_mtime(path, FileTime::from_unix_time(secs, nanos))
+}
+
 /// `0o444` for read-only files, else `0o644`.
 pub fn mode_of(meta: &Metadata) -> u32 {
     if meta.permissions().readonly() {

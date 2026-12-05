@@ -17,7 +17,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use filetime::FileTime;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
@@ -495,7 +494,7 @@ impl Job<'_> {
                     // Clones keep the object's read-only mode; rustc must be
                     // able to overwrite these files on a later rebuild.
                     crate::platform::set_mode(&tmp, o.mode | 0o200)?;
-                    filetime::set_file_mtime(&tmp, FileTime::now())?;
+                    crate::platform::set_mtime_now(&tmp)?;
                     if is_extern_stampable(&o.name) {
                         let _ = extern_identity::stamp(&tmp, &o.object);
                     }
