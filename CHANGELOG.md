@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - *(wrapper)* cache build-script runs on Windows and for workspace packages ([#73](https://github.com/dacsang97/naspeed/pull/73))
 
+### Fixed
+
+- *(wrapper)* stamp restored files with the kernel's clock ([#75](https://github.com/dacsang97/naspeed/pull/75))
+
 ## [0.16.0](https://github.com/dacsang97/naspeed/compare/v0.15.1...v0.16.0) - 2026-12-05
 
 ### Added
