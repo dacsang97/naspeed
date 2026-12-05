@@ -57,9 +57,22 @@ fn run_ok(cmd: &mut Command) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+/// The stored binary: `<stem>.exe` on Windows, the extension-less file elsewhere.
+fn is_binary(name: &str) -> bool {
+    if cfg!(windows) {
+        name.ends_with(".exe")
+    } else {
+        !name.contains('.')
+    }
+}
+
 const APP_OUTPUT: &str = r#"{"text":"hello","count":3} 42 lz4=true"#;
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "lz4-sys's build script recompiles C per target dir on Windows (build-script runs are not cached there), so lz4_sys and what links it differ"
+)]
 fn binary_hits_in_another_target_dir_and_runs() {
     let sb = Sandbox::new("exe-hit");
     sb.run("t1", &["build"]);
@@ -67,9 +80,11 @@ fn binary_hits_in_another_target_dir_and_runs() {
     let exe = entry
         .outputs
         .iter()
-        .find(|o| !o.name.contains('.'))
+        .find(|o| is_binary(&o.name))
         .expect("the binary is stored");
-    assert_ne!(exe.mode & 0o111, 0, "exec bits kept: {:o}", exe.mode);
+    if cfg!(unix) {
+        assert_ne!(exe.mode & 0o111, 0, "exec bits kept: {:o}", exe.mode);
+    }
 
     sb.run("t2", &["build"]);
     let (hits, _) = sb.usage();
@@ -157,6 +172,10 @@ fn edits_relink_replace_the_entry_and_failed_links_are_not_stored() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "lz4-sys's build script recompiles C per target dir on Windows (build-script runs are not cached there), so lz4_sys and what links it differ"
+)]
 fn test_harnesses_hit_unless_they_bake_in_a_checkout_path() {
     let sb = Sandbox::new("exe-test");
     let tests = sb.workspace.join("tests");
@@ -201,6 +220,10 @@ fn test_harnesses_hit_unless_they_bake_in_a_checkout_path() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "lz4-sys's build script recompiles C per target dir on Windows (build-script runs are not cached there), so lz4_sys and what links it differ"
+)]
 fn setting_explain_and_check_mode_cover_executables() {
     let sb = Sandbox::new("exe-check");
     let out = sb
@@ -280,11 +303,7 @@ fn hardlink_mode_restores_executables_as_independent_files() {
     build("t1");
     build("t2");
     let entry = only_entry(&sb, "sample_app");
-    let exe = entry
-        .outputs
-        .iter()
-        .find(|o| !o.name.contains('.'))
-        .unwrap();
+    let exe = entry.outputs.iter().find(|o| is_binary(&o.name)).unwrap();
     let object = sb
         .store
         .join("objects")
@@ -345,12 +364,10 @@ fn a_library_baking_its_checkout_path_is_rebuilt_in_another_checkout() {
     let mut cmd = sb.cargo("t2", &["test", "--test", "uses_fixtures"]);
     let out = run_ok(cmd.current_dir(&ws2).env("RUST_TEST_NOCAPTURE", "1"));
     let ws2_canonical = std::fs::canonicalize(&ws2).unwrap();
+    let fixtures =
+        |ws: &std::path::Path| format!("FIXTURES={}/fixtures", ws.join("greeting").display());
     assert!(
-        out.contains(&format!("FIXTURES={}/greeting/fixtures", ws2.display()))
-            || out.contains(&format!(
-                "FIXTURES={}/greeting/fixtures",
-                ws2_canonical.display()
-            )),
+        out.contains(&fixtures(&ws2)) || out.contains(&fixtures(&ws2_canonical)),
         "{out}"
     );
 

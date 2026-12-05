@@ -108,6 +108,16 @@ impl Sandbox {
         (hits, misses)
     }
 
+    /// Crate names of the misses recorded so far, oldest first.
+    pub fn missed_crates(&self) -> Vec<String> {
+        std::fs::read_to_string(self.store.join("usage.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.starts_with("M\t"))
+            .filter_map(|l| l.split('\t').nth(3).map(str::to_owned))
+            .collect()
+    }
+
     /// Run a naspeed subcommand against this sandbox's store and config.
     pub fn naspeed(&self, args: &[&str]) -> String {
         let out = Command::new(NASPEED)
