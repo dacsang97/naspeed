@@ -884,7 +884,7 @@ impl<'a> Run<'a> {
             cow_copy::clone_or_copy(&self.store.object_path(&o.object), &dst, self.cow_mode)?;
             if self.cow_mode != crate::config::CowMode::Hardlink {
                 crate::platform::set_mode(&dst, o.mode | 0o200)?;
-                filetime::set_file_mtime(&dst, filetime::FileTime::now())?;
+                crate::platform::set_mtime_now(&dst)?;
             }
         }
         for t in &entry.texts {

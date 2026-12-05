@@ -70,6 +70,25 @@ mod tests {
         assert_eq!(std::fs::read(&p).unwrap(), b"payload");
     }
 
+    /// A restored file must never look newer than a file created after it
+    /// (cargo's `invoked.timestamp`), or cargo sees the next build dirty.
+    #[test]
+    fn set_mtime_now_is_not_ahead_of_files_created_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let restored = dir.path().join("restored");
+        let later = dir.path().join("later");
+        std::fs::write(&restored, b"x").unwrap();
+        for _ in 0..2000 {
+            set_mtime_now(&restored).unwrap();
+            let _ = std::fs::remove_file(&later);
+            std::fs::write(&later, b"").unwrap();
+            let mtime = |p: &Path| {
+                filetime::FileTime::from_last_modification_time(&std::fs::metadata(p).unwrap())
+            };
+            assert!(mtime(&restored) <= mtime(&later));
+        }
+    }
+
     #[test]
     fn same_dir_is_same_device() {
         let dir = tempfile::tempdir().unwrap();

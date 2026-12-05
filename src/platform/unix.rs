@@ -9,6 +9,26 @@ pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
 }
 
+/// Set `path`'s mtime to now as the kernel stamps files (`UTIME_NOW`), not
+/// from the precise user-space clock: Linux stamps the files cargo creates
+/// from a coarse clock that can lag `SystemTime::now()` by a tick, so a
+/// precise "now" can be newer than a timestamp cargo writes right after it.
+pub fn set_mtime_now(path: &Path) -> io::Result<()> {
+    use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, UTIME_NOW, UTIME_OMIT};
+    let times = Timestamps {
+        last_access: Timespec {
+            tv_sec: 0,
+            tv_nsec: UTIME_OMIT,
+        },
+        last_modification: Timespec {
+            tv_sec: 0,
+            tv_nsec: UTIME_NOW,
+        },
+    };
+    rustix::fs::utimensat(CWD, path, &times, AtFlags::empty())?;
+    Ok(())
+}
+
 /// Permission bits (`0o777`) of a file.
 pub fn mode_of(meta: &Metadata) -> u32 {
     meta.permissions().mode() & 0o777
