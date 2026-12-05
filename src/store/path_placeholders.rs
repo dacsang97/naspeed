@@ -9,6 +9,23 @@ pub const CARGO_HOME_TOKEN: &str = "@NASPEED_CARGO_HOME@";
 /// The workspace root (rustc's cwd for workspace crates).
 pub const WORKSPACE_TOKEN: &str = "@NASPEED_WORKSPACE@";
 
+/// The same roots in their escaped form (`\\` for each backslash, as in
+/// JSON, dep-info `env-dep` values and Rust string literals). Only Windows
+/// paths differ from their escaped form. Decoding writes them back escaped,
+/// so a generated `"D:\\t\\debug\\build\\…"` literal stays valid Rust.
+const ESCAPED_TOKENS: [(&str, &str); 3] = [
+    (PROFILE_TOKEN, "@NASPEED_PROFILE_DIR_ESCAPED@"),
+    (CARGO_HOME_TOKEN, "@NASPEED_CARGO_HOME_ESCAPED@"),
+    (WORKSPACE_TOKEN, "@NASPEED_WORKSPACE_ESCAPED@"),
+];
+
+fn escaped_token(token: &str) -> &'static str {
+    ESCAPED_TOKENS
+        .iter()
+        .find(|(plain, _)| *plain == token)
+        .map_or("", |(_, escaped)| escaped)
+}
+
 #[derive(Debug, Clone)]
 pub struct Placeholders {
     /// (absolute path as text, token); longest path first so nested paths
@@ -70,15 +87,15 @@ impl Placeholders {
         self
     }
 
-    /// Absolute paths → tokens. Also rewrites the JSON-escaped form so
-    /// paths inside rustc's `--error-format=json` messages are covered.
+    /// Absolute paths → tokens; their escaped form (`\\`, as inside rustc's
+    /// `--error-format=json` messages) → the matching escaped token.
     pub fn encode(&self, text: &str) -> String {
         let mut out = text.to_owned();
         for (path, token) in &self.pairs {
             out = replace_path(&out, path, token);
             let escaped = json_escape(path);
             if escaped != *path {
-                out = replace_path(&out, &escaped, token);
+                out = replace_path(&out, &escaped, escaped_token(token));
             }
         }
         out
@@ -108,6 +125,7 @@ impl Placeholders {
         let mut out = text.to_owned();
         for token in [PROFILE_TOKEN, CARGO_HOME_TOKEN, WORKSPACE_TOKEN] {
             if let Some(path) = self.primary(token) {
+                out = out.replace(escaped_token(token), &json_escape(path));
                 out = out.replace(token, &escape(path));
             }
         }
@@ -213,9 +231,21 @@ mod tests {
         let msg = serde_json::json!({"artifact": "/work/a b\"q/target/debug/deps/libx.rmeta"})
             .to_string();
         let enc = a.encode(&msg);
-        assert!(enc.contains(PROFILE_TOKEN), "{enc}");
+        assert!(enc.contains(escaped_token(PROFILE_TOKEN)), "{enc}");
         let b = ph("/work/c\"d/target/debug");
         let dec: serde_json::Value = serde_json::from_str(&b.decode_json(&enc)).unwrap();
         assert_eq!(dec["artifact"], "/work/c\"d/target/debug/deps/libx.rmeta");
+    }
+
+    #[test]
+    fn escaped_windows_paths_restore_escaped() {
+        let from = Placeholders::new(Path::new(r"D:\w\t1\debug"), Path::new(r"C:\h\.cargo"));
+        let to = Placeholders::new(Path::new(r"D:\w\t2\debug"), Path::new(r"C:\h\.cargo"));
+        // A build script's generated Rust: an escaped literal and a raw path.
+        let generated = "const P: &str = \"D:\\\\w\\\\t1\\\\debug\\\\build\\\\x\\\\out\";\n// D:\\w\\t1\\debug\\build\\x\\out\n";
+        assert_eq!(
+            to.decode(&from.encode(generated)),
+            "const P: &str = \"D:\\\\w\\\\t2\\\\debug\\\\build\\\\x\\\\out\";\n// D:\\w\\t2\\debug\\build\\x\\out\n"
+        );
     }
 }
