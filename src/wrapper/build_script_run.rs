@@ -54,10 +54,6 @@ pub const REAL_SUFFIX: &str = ".naspeed-real";
 const LAUNCHER_MARKER: &str = "# naspeed build-script launcher";
 /// Ends the trailer of a Windows launcher (`launcher/build_script_launcher.rs`).
 const LAUNCHER_MAGIC: &[u8; 16] = b"NASPEED-LAUNCH01";
-/// Workspace scripts often generate large code naming the package
-/// (Slint, bindgen): text files up to this size get the package path
-/// replaced, so another checkout can share the run.
-const LOCAL_TEXT_LIMIT: u64 = 64 * 1024 * 1024;
 /// Manifest input that keys a workspace run by the raw package dir: some
 /// output stored as raw bytes names it, so only this checkout may restore it.
 const CHECKOUT_INPUT: &str = "checkout";
@@ -1060,12 +1056,7 @@ impl<'a> Run<'a> {
                 entry.dirs.push(rel);
                 self.snapshot(&path, entry)?;
             } else if meta.is_file() {
-                let limit = if self.local {
-                    LOCAL_TEXT_LIMIT
-                } else {
-                    TEXT_LIMIT
-                };
-                if meta.len() <= limit
+                if meta.len() <= TEXT_LIMIT
                     && let Ok(text) = std::fs::read_to_string(&path)
                 {
                     let encoded = self.placeholders.encode(&text);

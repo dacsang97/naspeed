@@ -40,8 +40,11 @@ fn main() {
     .unwrap();
 }
 "#;
-const GEN_MAIN: &str = r#"include!(concat!(env!("OUT_DIR"), "/gen.rs"));
-fn main() { print!("{TEXT}|{DIR}"); }
+/// Prints only the declared input: a binary holding `DIR` would bake the
+/// checkout path and rightly be keyed by it.
+const GEN_MAIN: &str = r#"#![allow(dead_code)]
+include!(concat!(env!("OUT_DIR"), "/gen.rs"));
+fn main() { print!("{TEXT}"); }
 "#;
 const NODECL_MANIFEST: &str = r#"[package]
 name = "nodecl"
@@ -135,10 +138,35 @@ impl Harness {
     fn gen_run_hits(&self) -> usize {
         self.count("build script hit crate_name=gen (build script run)")
     }
+
+    /// Hits of the `gen` crate itself (the binary), not of its build script.
+    fn gen_bin_hits(&self) -> usize {
+        std::fs::read_to_string(&self.log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.ends_with(": hit crate_name=gen"))
+            .count()
+    }
 }
 
-fn expected(input: &str, checkout: &Path) -> String {
-    format!("{input}|{}", checkout.join("gen").display())
+/// Whether `target`'s generated `gen.rs` holds `checkout`'s package dir as
+/// its `DIR` literal (escaped on Windows).
+fn generated_names(h: &Harness, target: &str, checkout: &Path) -> bool {
+    let needle = format!("{:?}", checkout.join("gen").to_string_lossy());
+    let mut stack = vec![h.sandbox.root.join(target).join("debug").join("build")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.file_name().is_some_and(|n| n == "gen.rs")
+                && std::fs::read_to_string(&path).is_ok_and(|t| t.contains(&needle))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[test]
@@ -149,28 +177,42 @@ fn declared_workspace_build_script_runs_are_restored() {
     let log = sandbox.root.join("naspeed.log");
     let h = Harness { sandbox, log };
 
-    assert_eq!(h.build_and_run(&ws, "a"), expected("one", &ws));
+    assert_eq!(h.build_and_run(&ws, "a"), "one");
+    assert!(generated_names(&h, "a", &ws));
     assert_eq!(h.gen_run_hits(), 0);
 
     // A fresh target dir restores the run.
-    assert_eq!(h.build_and_run(&ws, "b"), expected("one", &ws));
+    assert_eq!(h.build_and_run(&ws, "b"), "one");
+    assert!(generated_names(&h, "b", &ws));
     assert_eq!(
         h.gen_run_hits(),
         1,
         "a fresh target dir must restore the run"
     );
 
+    // Another checkout shares the first entry; its output names that
+    // checkout. The binary including that output hits too: its key hashes
+    // `OUT_DIR` with the checkout path normalised, large files included.
+    let bin_hits = h.gen_bin_hits();
+    let other = h.sandbox.root.join("checkout-two-at-another-path");
+    write_workspace(&other, "one");
+    assert_eq!(h.build_and_run(&other, "c"), "one");
+    assert!(
+        generated_names(&h, "c", &other),
+        "the restored output must name the other checkout"
+    );
+    assert_eq!(h.gen_run_hits(), 2, "another checkout must share the entry");
+    assert_eq!(
+        h.gen_bin_hits(),
+        bin_hits + 1,
+        "the binary must hit in another checkout"
+    );
+
     // An edited declared input reruns the script.
     std::thread::sleep(std::time::Duration::from_millis(1100));
     std::fs::write(ws.join("gen/input.txt"), "two").unwrap();
-    assert_eq!(h.build_and_run(&ws, "b"), expected("two", &ws));
-    assert_eq!(h.gen_run_hits(), 1, "an edited input must not hit");
-
-    // Another checkout shares the first entry; its output names that checkout.
-    let other = h.sandbox.root.join("checkout-two-at-another-path");
-    write_workspace(&other, "one");
-    assert_eq!(h.build_and_run(&other, "c"), expected("one", &other));
-    assert_eq!(h.gen_run_hits(), 2, "another checkout must share the entry");
+    assert_eq!(h.build_and_run(&ws, "b"), "two");
+    assert_eq!(h.gen_run_hits(), 2, "an edited input must not hit");
 
     // Undeclared inputs: never stored, never restored.
     assert_eq!(h.count("crate_name=nodecl (build script run)"), 0);

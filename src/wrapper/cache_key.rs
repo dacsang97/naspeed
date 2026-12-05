@@ -22,7 +22,9 @@ use super::key_inputs::{self, KeyField};
 use super::link_inputs::{self, LINK_DEP, LINKER_ENV, LinkerQuery};
 use super::rustc_args::RustcInvocation;
 use super::toolchain_fingerprint::Toolchain;
-use crate::store::content_hash::{dir_stat_signature, hash_dir, hash_dir_normalized, hash_file};
+use crate::store::content_hash::{
+    dir_stat_signature, hash_dir, hash_dir_normalized, hash_file, hash_file_normalized,
+};
 use crate::store::path_placeholders::{PROFILE_TOKEN, Placeholders};
 
 /// Bump whenever the inputs or their encoding change.
@@ -651,8 +653,15 @@ fn can_use_rmeta_externs(inv: &RustcInvocation, kind: UnitKind) -> bool {
 fn tier2_dep_value(dep: &str, env: &Env, ph: &Placeholders, cwd: &Path) -> (String, String) {
     if let Some(path) = dep.strip_prefix(FILE_DEP) {
         let full = cwd.join(ph.decode(path));
+        // Generated files (a build script's `OUT_DIR`) are restored with
+        // their paths rewritten for this target dir and checkout, so they are
+        // hashed normalised, like `OUT_DIR` in tier 1.
+        let generated = path.starts_with(PROFILE_TOKEN);
         let content = match std::fs::metadata(&full) {
             Ok(m) if m.is_dir() => hash_dir(&full, &[".git", "target"])
+                .map(|x| x.to_hex().to_string())
+                .unwrap_or_else(|_| "\0missing".into()),
+            Ok(_) if generated => hash_file_normalized(&full, &|text| ph.encode(text))
                 .map(|x| x.to_hex().to_string())
                 .unwrap_or_else(|_| "\0missing".into()),
             Ok(_) => hash_file(&full)
