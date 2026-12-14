@@ -5,7 +5,9 @@
 //! dir with `target_sweep` (units unused for the store's max age, default 14
 //! days; `ns dev` marks every unit its own cargo runs use). A profile dir
 //! cargo is using right now is skipped until the next round, so a sweep never
-//! races a build. `NASPEED_NO_AUTO_GC=1` turns it off.
+//! races a build. Each round also asks for the store's throttled trim
+//! (`gc::auto`), which otherwise only a wrapper starts and, inside a Windows
+//! job, cannot. `NASPEED_NO_AUTO_GC=1` turns both off.
 
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
@@ -17,6 +19,7 @@ use super::status_line;
 use crate::gc::{cargo_build_lock, target_dedup, target_sweep};
 use crate::store::cow_copy;
 use crate::store::physical_usage::human;
+use crate::store::volume_root;
 use crate::target_layout;
 
 /// First sweep once the initial check and build have settled.
@@ -28,7 +31,8 @@ pub fn spawn(target_dir: PathBuf, bus: LogBus) -> Option<JoinHandle<()>> {
     if std::env::var_os("NASPEED_NO_AUTO_GC").is_some() {
         return None;
     }
-    let age_days = crate::config::Settings::load().store_max_age_days;
+    let settings = crate::config::Settings::load();
+    let age_days = settings.store_max_age_days;
     let max_age = (age_days > 0.0).then(|| Duration::from_secs_f64(age_days * 86_400.0));
     Some(std::thread::spawn(move || {
         let mut due = Instant::now() + FIRST_DELAY;
@@ -39,6 +43,9 @@ pub fn spawn(target_dir: PathBuf, bus: LogBus) -> Option<JoinHandle<()>> {
             }
             due = Instant::now() + INTERVAL;
             sweep_once(&target_dir, max_age, &bus);
+            if let Some(store) = volume_root::store_for(&target_dir, &settings.stores) {
+                crate::gc::auto::maybe_spawn(&store, settings.min_free_disk_pct);
+            }
         }
     }))
 }

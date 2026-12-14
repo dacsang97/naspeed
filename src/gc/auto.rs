@@ -4,7 +4,7 @@
 //! never wait for it beyond the moment gc holds the exclusive store lock.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 const MARKER: &str = "last-auto-gc";
@@ -22,7 +22,7 @@ pub fn claim(store_root: &Path, interval: Duration) -> bool {
         .and_then(|t| SystemTime::now().duration_since(t).ok())
         .is_none_or(|age| age >= interval);
     // Touch first so concurrent wrappers do not all spawn a gc.
-    due && std::fs::write(&marker, b"").is_ok()
+    due && crate::platform::touch(&marker).is_ok()
 }
 
 /// Spawn `naspeed gc --auto` detached if a trim is due. Never fails a build.
@@ -42,18 +42,10 @@ pub fn maybe_spawn(store_root: &Path, min_free_disk_pct: f64) {
         return;
     };
     let mut cmd = Command::new(exe);
-    cmd.args(["gc", "--auto"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    // Detach into its own process group so `ns dev` stopping cargo's process
-    // group after cargo exits never kills or waits on background auto-gc.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let _ = cmd.spawn();
+    cmd.args(["gc", "--auto"]);
+    // Detached, so neither cargo nor `ns dev` stopping cargo's process group
+    // after cargo exits ever kills or waits on background auto-gc.
+    let _ = crate::platform::spawn_detached(&mut cmd);
 }
 
 #[cfg(test)]
@@ -68,6 +60,8 @@ mod tests {
         let old = filetime::FileTime::from_unix_time(1_600_000_000, 0);
         filetime::set_file_mtime(dir.path().join(MARKER), old).unwrap();
         assert!(claim(dir.path(), INTERVAL));
+        // Claiming an existing marker makes it fresh again.
+        assert!(!claim(dir.path(), INTERVAL));
     }
 
     #[test]

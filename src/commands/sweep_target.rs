@@ -4,7 +4,7 @@
 //! byte-identical files with clones, under cargo's build lock so an active
 //! build is left for the next caller.
 //!
-//! Spawned only after `NASPEED_SWEEP_STAMP` showed the dir due again;
+//! Spawned only after the dir's sweep stamp showed it due again;
 //! `NASPEED_NO_AUTO_GC` skips it entirely. Always quiet: the wrapper's
 //! stdout belongs to cargo.
 
@@ -56,13 +56,7 @@ pub fn due(profile_dir: &Path) -> bool {
 
 /// Mark the stamp without running the sweep (spawn path) or after it ran.
 pub fn touch(profile_dir: &Path) {
-    let stamp = stamp_path(profile_dir);
-    let _ = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&stamp)
-        .and_then(|f| filetime::set_file_mtime(&stamp, filetime::FileTime::now()).map(|_| f));
+    let _ = crate::platform::touch(&stamp_path(profile_dir));
 }
 
 pub fn run(profile_dir: &Path) -> anyhow::Result<u8> {
@@ -81,7 +75,7 @@ pub fn run(profile_dir: &Path) -> anyhow::Result<u8> {
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
     {
-        wait_for_exit(pid, MAX_WAIT_FOR_CARGO);
+        crate::platform::wait_for_exit(pid, MAX_WAIT_FOR_CARGO);
     }
     let settings = Settings::load();
     let age_days = settings.store_max_age_days;
@@ -119,31 +113,6 @@ pub fn run(profile_dir: &Path) -> anyhow::Result<u8> {
     Ok(0)
 }
 
-fn wait_for_exit(pid: u32, max: Duration) {
-    let deadline = std::time::Instant::now() + max;
-    while process_alive(pid) && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(250));
-    }
-}
-
-#[cfg(unix)]
-fn process_alive(pid: u32) -> bool {
-    let Ok(pid) = libc::pid_t::try_from(pid) else {
-        return false;
-    };
-    if pid <= 1 {
-        return false;
-    }
-    // SAFETY: kill with signal 0 sends nothing.
-    let rc = unsafe { libc::kill(pid, 0) };
-    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-#[cfg(not(unix))]
-fn process_alive(_pid: u32) -> bool {
-    false
-}
-
 /// Detached spawn used by the wrapper. Cheap when not due: one stat.
 /// Uses a non-blocking lock probe to avoid spawn storms without bumping the
 /// stamp prematurely (the stamp is updated only once the sweep succeeds).
@@ -160,21 +129,12 @@ pub fn maybe_spawn(profile_dir: &Path) {
         return;
     };
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("__sweep-target")
-        .arg(profile_dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-        cmd.env(
-            AFTER_PID_ENV,
-            std::os::unix::process::parent_id().to_string(),
-        );
+    cmd.arg("__sweep-target").arg(profile_dir);
+    // The wrapper's parent is the cargo holding the build lock.
+    if let Some(cargo) = crate::platform::parent_pid() {
+        cmd.env(AFTER_PID_ENV, cargo.to_string());
     }
-    let _ = cmd.spawn();
+    let _ = crate::platform::spawn_detached(&mut cmd);
 }
 
 /// Generations to retain per binary owner beyond live/leased ones.

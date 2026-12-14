@@ -4,6 +4,8 @@ use std::fs::Metadata;
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
@@ -85,6 +87,45 @@ pub fn lower_priority() {
     // SAFETY: plain libc call on the current process.
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS, 0, 15);
+    }
+}
+
+/// Start `cmd` as a background process that outlives the caller and return
+/// its pid: no stdio, and its own process group, so stopping the caller's
+/// group (`ns dev` stopping cargo's) never kills or waits on it.
+pub fn spawn_detached(cmd: &mut Command) -> io::Result<u32> {
+    use std::os::unix::process::CommandExt;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    cmd.spawn().map(|child| child.id())
+}
+
+/// Pid of the process that started this one (for a wrapper: cargo).
+pub fn parent_pid() -> Option<u32> {
+    Some(std::os::unix::process::parent_id())
+}
+
+fn process_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid <= 1 {
+        return false;
+    }
+    // Signal 0 checks existence; EPERM still means it exists.
+    // SAFETY: kill with signal 0 sends nothing.
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Block until process `pid` is gone, or `max` has passed (a pid can be
+/// reused, so callers cap the wait).
+pub fn wait_for_exit(pid: u32, max: Duration) {
+    let deadline = Instant::now() + max;
+    while process_alive(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
     }
 }
 

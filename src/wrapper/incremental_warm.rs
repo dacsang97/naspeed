@@ -105,60 +105,24 @@ pub fn spawn(program: &Path, args: &[OsString]) {
     cmd.arg(SUBCOMMAND)
         .arg(program)
         .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
         // Cargo's jobserver fds are not ours to use once the wrapper exits.
         .env_remove("CARGO_MAKEFLAGS")
         .env_remove("MAKEFLAGS")
         .env_remove("MFLAGS");
-    // Detach into its own process group so a parent `ns dev` stopping cargo's
-    // process group after cargo exits never kills or waits on warm-ups.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-        // The wrapper's parent is the cargo running this build.
-        cmd.env(
-            AFTER_PID_ENV,
-            std::os::unix::process::parent_id().to_string(),
-        );
+    // The wrapper's parent is the cargo running this build.
+    if let Some(cargo) = crate::platform::parent_pid() {
+        cmd.env(AFTER_PID_ENV, cargo.to_string());
     }
-    match cmd.spawn() {
-        Ok(child) => tracing::debug!(
+    // Detached, so neither cargo nor a parent `ns dev` stopping cargo's
+    // process group after cargo exits ever kills or waits on warm-ups.
+    match crate::platform::spawn_detached(&mut cmd) {
+        Ok(pid) => tracing::debug!(
             crate_name = crate_name(args).unwrap_or_default(),
-            pid = child.id(),
+            pid,
             "incremental warm-up started"
         ),
         Err(e) => tracing::debug!("incremental warm-up not started: {e}"),
     }
-}
-
-/// Block until process `pid` is gone, or `max` has passed.
-fn wait_for_exit(pid: u32, max: std::time::Duration) {
-    let deadline = std::time::Instant::now() + max;
-    while process_alive(pid) && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    }
-}
-
-#[cfg(unix)]
-fn process_alive(pid: u32) -> bool {
-    let Ok(pid) = libc::pid_t::try_from(pid) else {
-        return false;
-    };
-    if pid <= 1 {
-        return false;
-    }
-    // Signal 0 checks existence; EPERM still means it exists.
-    // SAFETY: kill with signal 0 sends nothing.
-    let rc = unsafe { libc::kill(pid, 0) };
-    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-#[cfg(not(unix))]
-fn process_alive(_pid: u32) -> bool {
-    false
 }
 
 /// `--crate-name` from rustc arguments, for logs.
@@ -249,7 +213,7 @@ pub fn run(program: &Path, args: &[OsString]) -> i32 {
         .ok()
         .and_then(|p| p.parse::<u32>().ok())
     {
-        wait_for_exit(pid, MAX_WAIT);
+        crate::platform::wait_for_exit(pid, MAX_WAIT);
     }
     let settings = Settings::load();
     let nanos = std::time::SystemTime::now()
@@ -288,30 +252,6 @@ pub fn run(program: &Path, args: &[OsString]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(unix)]
-    #[test]
-    fn waits_until_the_process_exits_and_no_longer() {
-        use std::time::{Duration, Instant};
-        let mut child = std::process::Command::new("sleep")
-            .arg("0.5")
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        // Reaped as soon as it exits, as cargo's parent would.
-        let reaper = std::thread::spawn(move || child.wait());
-        let started = Instant::now();
-        wait_for_exit(pid, Duration::from_secs(20));
-        let waited = started.elapsed();
-        assert!(waited >= Duration::from_millis(300), "{waited:?}");
-        assert!(waited < Duration::from_secs(10), "{waited:?}");
-        reaper.join().unwrap().unwrap();
-
-        // A process that never exits: the wait is capped.
-        let started = Instant::now();
-        wait_for_exit(std::process::id(), Duration::from_millis(300));
-        assert!(started.elapsed() >= Duration::from_millis(300));
-    }
 
     /// A warm-up holding the only slot gives it up as soon as a foreground
     /// build waits for it, then reruns once the build is done.

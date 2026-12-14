@@ -116,7 +116,7 @@ fn warn_required_without_remotes(store: &Store) {
     if recent {
         return;
     }
-    let _ = std::fs::write(&marker, b"");
+    let _ = crate::platform::touch(&marker);
     tracing::warn!("remote_required is set but no remote is configured");
     eprintln!(
         "warning: naspeed: remote_required (NASPEED_REMOTE_REQUIRED) is set but no remote is \
