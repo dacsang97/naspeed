@@ -2,22 +2,30 @@
 //! attribute stands in for "no write bit", and every file is "executable"
 //! by extension. Attributes live in alternate data streams.
 
-use std::ffi::OsString;
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fs::Metadata;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
 
 use filetime::FileTime;
-use windows_sys::Win32::Foundation::FILETIME;
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
     GetDiskFreeSpaceExW, GetFileInformationByHandle, SetFileTime,
 };
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows_sys::Win32::System::Threading::{
-    BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass,
+    BELOW_NORMAL_PRIORITY_CLASS, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetCurrentProcess, INFINITE, OpenProcess,
+    PROCESS_INFORMATION, PROCESS_SYNCHRONIZE, STARTUPINFOW, SetPriorityClass, WaitForSingleObject,
 };
 
 /// NUL-terminated UTF-16 for Win32 calls.
@@ -207,6 +215,179 @@ pub fn lower_priority() {
     // SAFETY: pseudo-handle of the current process.
     unsafe {
         SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+    }
+}
+
+/// Appends `arg` to a command line the way the C runtime (and so the
+/// child's `std::env::args`) splits it back: quoted when empty or holding
+/// blanks, backslashes doubled only where a quote follows them.
+fn append_arg(line: &mut Vec<u16>, arg: &OsStr) {
+    const QUOTE: u16 = b'"' as u16;
+    const BACKSLASH: u16 = b'\\' as u16;
+    let quote = arg.is_empty()
+        || arg
+            .encode_wide()
+            .any(|c| c == u16::from(b' ') || c == u16::from(b'\t'));
+    if quote {
+        line.push(QUOTE);
+    }
+    let mut backslashes = 0;
+    for c in arg.encode_wide() {
+        if c == BACKSLASH {
+            backslashes += 1;
+        } else {
+            if c == QUOTE {
+                // The run before a quote is doubled, and the quote escaped.
+                line.extend(std::iter::repeat_n(BACKSLASH, backslashes + 1));
+            }
+            backslashes = 0;
+        }
+        line.push(c);
+    }
+    if quote {
+        // A trailing run must not escape the closing quote.
+        line.extend(std::iter::repeat_n(BACKSLASH, backslashes));
+        line.push(QUOTE);
+    }
+}
+
+/// This process's environment with `cmd`'s changes applied, as the sorted
+/// `NAME=value\0…\0` block `CreateProcessW` takes; `None` when `cmd` changes
+/// nothing and the child can simply inherit. Names fold case, like Windows.
+fn environment_block(cmd: &Command) -> Option<Vec<u16>> {
+    let mut changes = cmd.get_envs().peekable();
+    changes.peek()?;
+    let fold = |name: &OsStr| name.to_string_lossy().to_uppercase();
+    let mut vars: BTreeMap<String, (OsString, OsString)> = std::env::vars_os()
+        .map(|(name, value)| (fold(&name), (name, value)))
+        .collect();
+    for (name, value) in changes {
+        match value {
+            Some(value) => vars.insert(fold(name), (name.to_owned(), value.to_owned())),
+            None => vars.remove(&fold(name)),
+        };
+    }
+    let mut block = Vec::new();
+    for (name, value) in vars.values() {
+        block.extend(name.encode_wide());
+        block.push(u16::from(b'='));
+        block.extend(value.encode_wide());
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    Some(block)
+}
+
+/// Start `cmd` as a background process that outlives the caller and return
+/// its pid. `cmd`'s program must be the path of the executable; its stdio
+/// settings are not used.
+///
+/// The child inherits no handles. A child started the usual way inherits
+/// every inheritable handle of this process, among them the pipes cargo
+/// reads a wrapper's output from, and cargo waits for the last holder of
+/// those pipes before it takes the compile as finished: a detached helper
+/// would stall the build for as long as it runs. It gets a console of its
+/// own without a window and its own process group, so neither Ctrl-C in the
+/// caller's terminal nor that terminal closing ends it.
+pub fn spawn_detached(cmd: &mut Command) -> io::Result<u32> {
+    let program = cmd.get_program();
+    let mut line = Vec::new();
+    append_arg(&mut line, program);
+    for arg in cmd.get_args() {
+        line.push(u16::from(b' '));
+        append_arg(&mut line, arg);
+    }
+    if line.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "NUL in a command-line argument",
+        ));
+    }
+    line.push(0);
+    let application = wide(Path::new(program));
+    let environment = environment_block(cmd);
+    let directory = cmd.get_current_dir().map(wide);
+    // SAFETY: plain data; `cb` is the only field that must be set.
+    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    startup.cb = size_of::<STARTUPINFOW>() as u32;
+    // SAFETY: plain data, filled by the call.
+    let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: every pointer is to a NUL-terminated buffer (the environment
+    // block doubly) that outlives the call, or null; the command line is
+    // mutable as the API requires; no handle is inherited.
+    let ok = unsafe {
+        CreateProcessW(
+            application.as_ptr(),
+            line.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            environment
+                .as_ref()
+                .map_or(std::ptr::null(), |block| block.as_ptr().cast()),
+            directory
+                .as_ref()
+                .map_or(std::ptr::null(), |dir| dir.as_ptr()),
+            &startup,
+            &mut info,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: both handles were just returned to us and are not used again.
+    unsafe {
+        CloseHandle(info.hThread);
+        CloseHandle(info.hProcess);
+    }
+    Ok(info.dwProcessId)
+}
+
+/// Pid of the process that started this one (for a wrapper: cargo).
+pub fn parent_pid() -> Option<u32> {
+    let me = std::process::id();
+    // SAFETY: a snapshot of the process list; closed below.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: plain data; `dwSize` must be set before the first call.
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+    let mut parent = None;
+    // SAFETY: valid snapshot handle and a correctly sized entry.
+    let mut more = unsafe { Process32FirstW(snapshot, &mut entry) };
+    while more != 0 {
+        if entry.th32ProcessID == me {
+            parent = Some(entry.th32ParentProcessID);
+            break;
+        }
+        // SAFETY: as above.
+        more = unsafe { Process32NextW(snapshot, &mut entry) };
+    }
+    // SAFETY: the snapshot handle is ours.
+    unsafe { CloseHandle(snapshot) };
+    parent.filter(|pid| *pid != 0)
+}
+
+/// Block until process `pid` is gone, or `max` has passed (a pid can be
+/// reused, so callers cap the wait). A process that cannot be opened counts
+/// as gone.
+pub fn wait_for_exit(pid: u32, max: Duration) {
+    // SAFETY: returns null when the process is gone or not ours to watch.
+    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if process.is_null() {
+        return;
+    }
+    let millis = max.as_millis().min(u128::from(INFINITE - 1)) as u32;
+    // SAFETY: valid process handle, closed right after the wait.
+    unsafe {
+        WaitForSingleObject(process, millis);
+        CloseHandle(process);
     }
 }
 

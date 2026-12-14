@@ -142,3 +142,26 @@ fn age_trim_evicts_unused_entries_under_the_cap() {
     // Builds still work from an empty store.
     sb.run("t2", &["build"]);
 }
+
+/// The wrapper of a build starts the sweep of its profile dir detached; the
+/// sweep waits for that cargo to release the build lock, then runs.
+#[test]
+fn a_finished_build_leaves_its_profile_dir_swept() {
+    let sb = Sandbox::new("autosweep");
+    let out = sb
+        .cargo("t1", &["build"])
+        .env_remove("NASPEED_NO_AUTO_GC")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stamp = sb.root.join("t1/debug/.naspeed-sweep-stamp");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while !stamp.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(stamp.exists(), "the sweep never ran");
+}

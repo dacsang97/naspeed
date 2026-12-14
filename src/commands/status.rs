@@ -34,9 +34,24 @@ pub fn registered_targets(store: &Store) -> Vec<PathBuf> {
     let Ok(mut stmt) = conn.prepare("SELECT profile_dir FROM targets ORDER BY profile_dir") else {
         return Vec::new();
     };
-    stmt.query_map([], |r| r.get::<_, String>(0))
+    let dirs = stmt
+        .query_map([], |r| r.get::<_, String>(0))
         .map(|rows| rows.flatten().map(PathBuf::from).collect())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    one_path_per_dir(dirs)
+}
+
+/// Cargo names a target dir the way `--target-dir` or `CARGO_TARGET_DIR`
+/// spelled it (`a/../b/target`, mixed separators on Windows), so one dir can
+/// be registered under several spellings. Each existing dir is kept once,
+/// under its first spelling; a sweep or a size must not count it twice.
+fn one_path_per_dir(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    dirs.into_iter()
+        .filter(|dir| {
+            seen.insert(crate::platform::canonicalize(dir).unwrap_or_else(|_| dir.clone()))
+        })
+        .collect()
 }
 
 /// One log line for a tree's size: logical bytes, and when the filesystem
@@ -243,4 +258,25 @@ fn doctor() -> Result<u8> {
     } else {
         1
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dir_registered_under_two_spellings_is_listed_once() {
+        let root = tempfile::tempdir().unwrap();
+        let debug = root.path().join("target").join("debug");
+        std::fs::create_dir_all(&debug).unwrap();
+        let respelled = root
+            .path()
+            .join("target")
+            .join("..")
+            .join("target")
+            .join("debug");
+        let gone = root.path().join("gone").join("debug");
+        let dirs = one_path_per_dir(vec![debug.clone(), respelled, gone.clone()]);
+        assert_eq!(dirs, [debug, gone]);
+    }
 }

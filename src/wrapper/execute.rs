@@ -834,17 +834,8 @@ impl Job<'_> {
             return Ok(false);
         };
         let mut cmd = Command::new(exe);
-        cmd.arg("__store-executable")
-            .arg(&job_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
-        if cmd.spawn().is_err() {
+        cmd.arg("__store-executable").arg(&job_path);
+        if crate::platform::spawn_detached(&mut cmd).is_err() {
             let _ = std::fs::remove_dir_all(&stage_dir);
             return Ok(false);
         }

@@ -2,6 +2,7 @@
 //! `getattrlist(ATTR_CMNEXT_PRIVATESIZE)` gives the bytes a file does not
 //! share with any other file, which is what deleting it would free.
 
+use std::fs::Metadata;
 use std::path::Path;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -71,15 +72,19 @@ pub fn private_size(_path: &Path) -> Option<u64> {
 
 pub fn file_usage(path: &Path) -> Usage {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => Usage {
-            files: 1,
-            logical: meta.len(),
-            private: private_size(path),
-        },
+        Ok(meta) if meta.is_file() => usage_of(path, &meta),
         _ => Usage {
             private: Some(0),
             ..Usage::default()
         },
+    }
+}
+
+fn usage_of(path: &Path, meta: &Metadata) -> Usage {
+    Usage {
+        files: 1,
+        logical: meta.len(),
+        private: private_size(path),
     }
 }
 
@@ -89,7 +94,10 @@ pub fn file_usage(path: &Path) -> Usage {
 /// A clone-shared file that naspeed did not place or store is counted at
 /// half its size, which is exact for cargo's two-copy uplifts.
 pub fn target_file_unshared(path: &Path) -> Option<u64> {
-    let len = std::fs::symlink_metadata(path).ok()?.len();
+    unshared(path, std::fs::symlink_metadata(path).ok()?.len())
+}
+
+fn unshared(path: &Path, len: u64) -> Option<u64> {
     match private_size(path)? {
         0 if crate::wrapper::extern_identity::read_xattr(path).is_none() => Some(len / 2),
         p => Some(p),
@@ -98,18 +106,21 @@ pub fn target_file_unshared(path: &Path) -> Option<u64> {
 
 /// `tree_usage` with `target_file_unshared` as the private size.
 pub fn target_tree_usage(dir: &Path) -> Usage {
-    walk(dir, &|p| Usage {
+    walk(dir, &|p, meta| Usage {
         files: 1,
-        logical: std::fs::symlink_metadata(p).map(|m| m.len()).unwrap_or(0),
-        private: target_file_unshared(p),
+        logical: meta.len(),
+        private: unshared(p, meta.len()),
     })
 }
 
 pub fn tree_usage(dir: &Path) -> Usage {
-    walk(dir, &file_usage)
+    walk(dir, &usage_of)
 }
 
-fn walk(dir: &Path, per_file: &dyn Fn(&Path) -> Usage) -> Usage {
+/// Sums `per_file` over the regular files below `dir`. Each file's metadata
+/// is the directory entry's: on Windows the listing already holds it, so a
+/// target dir of 100 000 files costs no `stat` per file.
+fn walk(dir: &Path, per_file: &dyn Fn(&Path, &Metadata) -> Usage) -> Usage {
     let mut total = Usage {
         private: Some(0),
         ..Usage::default()
@@ -123,8 +134,10 @@ fn walk(dir: &Path, per_file: &dyn Fn(&Path) -> Usage) -> Usage {
         };
         if file_type.is_dir() {
             total.add(walk(&entry.path(), per_file));
-        } else if file_type.is_file() {
-            total.add(per_file(&entry.path()));
+        } else if file_type.is_file()
+            && let Ok(meta) = entry.metadata()
+        {
+            total.add(per_file(&entry.path(), &meta));
         }
     }
     total

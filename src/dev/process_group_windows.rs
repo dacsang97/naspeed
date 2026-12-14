@@ -81,6 +81,14 @@ pub struct GroupChild {
 impl GroupChild {
     pub fn spawn(mut cmd: Command) -> Result<GroupChild> {
         cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        // Nothing the child starts can leave the job or outlive it. Helpers a
+        // naspeed wrapper starts to work once cargo has exited (target sweep,
+        // incremental warm-up, store trim) would keep the job alive for the
+        // whole stop grace and then be killed, so a cargo run here starts
+        // none; `ns dev` sweeps its target dir and trims the store itself
+        // (`target_gc`).
+        cmd.env("NASPEED_NO_AUTO_GC", "1")
+            .env("NASPEED_WARM_INCREMENTAL", "0");
         let job = new_job()?;
         let child = cmd
             .spawn()
